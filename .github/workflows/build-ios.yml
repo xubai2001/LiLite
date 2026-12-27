@@ -116,6 +116,7 @@ jobs:
         id: build
         env:
           BUILD_MODE: ${{ inputs.build_mode || 'release' }}
+          PILI_FAST_BUILD: "1"
         run: |
           CPUS=$(sysctl -n hw.ncpu)
           export PILI_MEDIA_JOBS="$CPUS"
