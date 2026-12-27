@@ -48,8 +48,9 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
-          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
-          export PATH="/opt/homebrew/bin:$PATH"
+          BREW_BIN="$(brew --prefix)/bin"
+          echo "$BREW_BIN" >> "$GITHUB_PATH"
+          export PATH="$BREW_BIN:$PATH"
           missing=()
           command -v meson >/dev/null 2>&1 || missing+=(meson)
           command -v ninja >/dev/null 2>&1 || missing+=(ninja)
@@ -57,6 +58,23 @@ jobs:
           if [ "${#missing[@]}" -gt 0 ]; then
             brew install "${missing[@]}"
           fi
+          install_jinja2() {
+            local py="$1"
+            [ -x "$py" ] || return 0
+            echo "Checking jinja2 for: $py"
+            if ! "$py" -c "import jinja2" >/dev/null 2>&1; then
+              "$py" -m pip install --break-system-packages --quiet jinja2 || {
+                "$py" -m ensurepip --upgrade || true
+                "$py" -m pip install --break-system-packages --quiet jinja2
+              }
+            fi
+            "$py" -c "import jinja2; print('$py -> jinja2', jinja2.__version__)"
+          }
+          install_jinja2 "$(command -v python3)"
+          MESON_PY=$(head -n1 "$(command -v meson)" | sed 's/^#![[:space:]]*//')
+          case "$MESON_PY" in
+            *python*) install_jinja2 "$MESON_PY" ;;
+          esac
           meson --version
           ninja --version
           pkg-config --version
