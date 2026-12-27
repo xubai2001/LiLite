@@ -16,34 +16,49 @@ struct SharedFollowing: View {
         Text("共 \(total) 人").piliFont(.caption).foregroundStyle(.secondary).padding(.horizontal)
       }
       PageList(empty: "暂无用户") { cursor in
-        let fields = (cursor ?? "1:0").split(separator: ":")
-        let page = Int(fields.first ?? "1") ?? 1
-        let offset = Int(fields.last ?? "0") ?? 0
-        struct Result: Decodable { let list: [Creator]?, total: Int? }
-        guard let account = try await AccountJar.shared.current(), account.id == uid,
-          let csrf = account.csrf
-        else { throw ServiceError("请重新登录") }
-        let r = try await BiliAPI.shared.read(
-          alsoFollowsCreator
-            ? "/x/relation/followings/followed_upper" : "/x/relation/same/followings",
-          ["vmid": String(mid), "pn": String(page), "csrf": csrf, "web_location": "333.789"],
-          expectedAccount: uid, as: Result.self)
-        try Task.checkCancellation()
-        total = r.total
-        let rows = r.list ?? []
-        let seen = offset + rows.count
-        return Page(
-          items: rows, next: !rows.isEmpty && seen < (r.total ?? 0) ? "\(page+1):\(seen)" : nil)
+        try await loadSharedPage(cursor)
       } row: { person in
         CreatorLink(person: person)
       }
-    }.navigationTitle(alsoFollowsCreator ? "我关注的" + (total.map(String.init) ?? "") + "人也关注了" + (remoteName ?? "TA") : (remoteName.map { "我与" + $0 + "的" } ?? "") + "共同关注")
+    }
+    .navigationTitle(navTitle)
     .task(id: "\(mid):\(accounts.state.active ?? "")") {
       remoteName = nil
       guard accounts.state.active == uid else { return }
       let name = try? await BiliAPI.shared.creatorCardName(String(mid), owner: uid)
       if !Task.isCancelled, accounts.state.active == uid { remoteName = name }
     }
+  }
+
+  private var navTitle: String {
+    if alsoFollowsCreator {
+      let countText = total.map(String.init) ?? ""
+      return "我关注的\(countText)人也关注了\(remoteName ?? "TA")"
+    }
+    let prefix = remoteName.map { "我与\($0)的" } ?? ""
+    return "\(prefix)共同关注"
+  }
+
+  private func loadSharedPage(_ cursor: String?) async throws -> Page<Creator> {
+    let fields = (cursor ?? "1:0").split(separator: ":")
+    let page = Int(fields.first ?? "1") ?? 1
+    let offset = Int(fields.last ?? "0") ?? 0
+    struct Result: Decodable { let list: [Creator]?, total: Int? }
+    guard let account = try await AccountJar.shared.current(), account.id == uid,
+      let csrf = account.csrf
+    else { throw ServiceError("请重新登录") }
+    let path = alsoFollowsCreator
+      ? "/x/relation/followings/followed_upper" : "/x/relation/same/followings"
+    let r = try await BiliAPI.shared.read(
+      path,
+      ["vmid": String(mid), "pn": String(page), "csrf": csrf, "web_location": "333.789"],
+      expectedAccount: uid, as: Result.self)
+    try Task.checkCancellation()
+    total = r.total
+    let rows = r.list ?? []
+    let seen = offset + rows.count
+    let next: String? = (!rows.isEmpty && seen < (r.total ?? 0)) ? "\(page + 1):\(seen)" : nil
+    return Page(items: rows, next: next)
   }
 }
 struct CreatorGroupEditor: View {

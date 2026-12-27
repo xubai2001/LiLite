@@ -55,22 +55,51 @@ struct CreatorGuards: View {
   }
   var body: some View {
     PageList(empty: "暂无大航海成员", autoMore: true) { cursor in
-      let page = Int(cursor ?? "1") ?? 1
-      let r = try await BiliAPI.shared.read(
-        "/xlive/app-ucenter/v1/guard/MainGuardCardAll",
-        ["page": String(page), "page_size": "20", "ruid": String(mid)],
-        host: "api.live.bilibili.com", expectedAccount: accounts.state.active ?? "", as: Payload.self)
-      return Page(items: (r.guard_top_list ?? []).enumerated().map { Ranked(rank: (page - 1) * 20 + $0.offset + 1, member: $0.element) }, next: r.has_more == 1 && !(r.guard_top_list ?? []).isEmpty ? String(page + 1) : nil)
+      try await loadGuardPage(cursor)
     } row: { entry in
-      let r = entry.member
-      PlainRowLink {
-        CreatorSpace(mid: r.uid, name: r.username ?? "用户")
-      } label: {
-        RankedPersonRow(
-          rank: entry.rank, avatar: r.face.flatMap(httpsURL), name: r.username ?? "用户",
-          tag: r.guard_level.flatMap { [1: "总督", 2: "提督", 3: "舰长"][$0] },
-          tagColor: r.guard_level == 1 ? .red : r.guard_level == 2 ? .purple : .blue)
+      guardRow(entry)
+    }
+    .id(accounts.state.active)
+    .navigationTitle(guardTitle)
+  }
+
+  private var guardTitle: String {
+    let ownerPrefix = name.map { "\($0)的" } ?? ""
+    let countSuffix = total.map { "（\($0)）" } ?? ""
+    return "\(ownerPrefix)舰队\(countSuffix)"
+  }
+
+  private func loadGuardPage(_ cursor: String?) async throws -> Page<Ranked> {
+    let page = Int(cursor ?? "1") ?? 1
+    let r = try await BiliAPI.shared.read(
+      "/xlive/app-ucenter/v1/guard/MainGuardCardAll",
+      ["page": String(page), "page_size": "20", "ruid": String(mid)],
+      host: "api.live.bilibili.com", expectedAccount: accounts.state.active ?? "", as: Payload.self)
+    let list = r.guard_top_list ?? []
+    let items: [Ranked] = list.enumerated().map {
+      Ranked(rank: (page - 1) * 20 + $0.offset + 1, member: $0.element)
+    }
+    let next: String? = (r.has_more == 1 && !list.isEmpty) ? String(page + 1) : nil
+    return Page(items: items, next: next)
+  }
+
+  private func guardRow(_ entry: Ranked) -> some View {
+    let r = entry.member
+    let tag: String? = r.guard_level.flatMap { level in
+      switch level {
+      case 1: return "总督"
+      case 2: return "提督"
+      case 3: return "舰长"
+      default: return nil
       }
-    }.id(accounts.state.active).navigationTitle((name.map { $0 + "的" } ?? "") + "舰队" + (total.map { "（" + String($0) + "）" } ?? ""))
+    }
+    let tagColor: Color = r.guard_level == 1 ? .red : (r.guard_level == 2 ? .purple : .blue)
+    return PlainRowLink {
+      CreatorSpace(mid: r.uid, name: r.username ?? "用户")
+    } label: {
+      RankedPersonRow(
+        rank: entry.rank, avatar: r.face.flatMap(httpsURL), name: r.username ?? "用户",
+        tag: tag, tagColor: tagColor)
+    }
   }
 }
