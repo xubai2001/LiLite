@@ -16,19 +16,7 @@ import UIKit
         MainActor.assumeIsolated { receive(event) }
       })
     }
-    if #available(iOS 27, *) {
-      observe(AVAudioSession.didBecomeInactiveNotification) { n in
-        guard let state = n.userInfo?[AVAudioSession.deactivationContextKey]
-          as? AVAudioSession.DeactivationContext else { return .appInactive }
-        guard state.source == .system else { return .appInactive }
-        if let reason = state.interruptionContext?.reason, reason != .default { return .outputLost }
-        return .systemInterruption
-      }
-      observe(AVAudioSession.resumptionRecommendationNotification) { n in
-        let advice = n.userInfo?[AVAudioSession.resumptionContextKey] as? AVAudioSession.ResumptionContext
-        return .recommendation(advice?.recommendation == .shouldResume)
-      }
-    } else {
+    let observeLegacyInterruption = {
       observe(AVAudioSession.interruptionNotification) { n in
         guard let code = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber,
           let kind = AVAudioSession.InterruptionType(rawValue: code.uintValue) else { return nil }
@@ -44,6 +32,25 @@ import UIKit
         }
       }
     }
+    #if compiler(>=6.4)
+    if #available(iOS 27, *) {
+      observe(AVAudioSession.didBecomeInactiveNotification) { n in
+        guard let state = n.userInfo?[AVAudioSession.deactivationContextKey]
+          as? AVAudioSession.DeactivationContext else { return .appInactive }
+        guard state.source == .system else { return .appInactive }
+        if let reason = state.interruptionContext?.reason, reason != .default { return .outputLost }
+        return .systemInterruption
+      }
+      observe(AVAudioSession.resumptionRecommendationNotification) { n in
+        let advice = n.userInfo?[AVAudioSession.resumptionContextKey] as? AVAudioSession.ResumptionContext
+        return .recommendation(advice?.recommendation == .shouldResume)
+      }
+    } else {
+      observeLegacyInterruption()
+    }
+    #else
+    observeLegacyInterruption()
+    #endif
     observe(AVAudioSession.routeChangeNotification) { n in
       (n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue
         == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue ? .outputLost : nil

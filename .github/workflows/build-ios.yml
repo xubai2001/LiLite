@@ -29,7 +29,7 @@ concurrency:
 jobs:
   build-ipa:
     name: Build Unsigned IPA (${{ inputs.build_mode || 'release' }})
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 45
 
     steps:
