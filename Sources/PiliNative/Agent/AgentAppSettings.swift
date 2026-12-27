@@ -421,7 +421,7 @@ struct AgentSettingsChangeReceipt: Sendable {
         key: "images.nightDim", title: "深色模式调暗网络图片", category: cat, storageKey: "images.nightTint",
         kindHint: "bool (true=开启调暗, false=不调暗)", keywords: "护眼 夜间 图片 调暗 night dim",
         read: {
-          let raw = (UserDefaults.standard.object(forKey: "images.nightTint") as? NSNumber)?.uint32Value ?? NightAppearance.white
+          let raw = (UserDefaults.standard.object(forKey: "images.nightTint") as? NSNumber)?.intValue ?? NightAppearance.white
           return raw != NightAppearance.white ? "开启" : "关闭"
         },
         write: { val in
