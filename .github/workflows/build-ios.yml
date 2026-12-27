@@ -18,6 +18,15 @@ on:
           - release
           - release-personal
           - debug
+      runner:
+        description: "GitHub-hosted macOS runner image"
+        required: false
+        default: "macos-26-intel"
+        type: choice
+        options:
+          - macos-26-intel
+          - macos-26
+          - xcode-27
 
 permissions:
   contents: read
@@ -29,7 +38,7 @@ concurrency:
 jobs:
   build-ipa:
     name: Build Unsigned IPA (${{ inputs.build_mode || 'release' }})
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 45
 
     steps:
