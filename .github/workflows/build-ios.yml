@@ -39,7 +39,7 @@ jobs:
   build-ipa:
     name: Build Unsigned IPA (${{ inputs.build_mode || 'release' }})
     runs-on: ${{ inputs.runner || 'macos-26-intel' }}
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository

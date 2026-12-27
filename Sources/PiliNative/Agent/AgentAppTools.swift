@@ -42,7 +42,37 @@ extension AgentTools {
 
   static func appControlSchemas(hasVideoContext: Bool) -> [AgentToolSchema] {
     var list: [AgentToolSchema] = []
+    list.append(contentsOf: settingsAndSystemSchemas())
+    list.append(contentsOf: navigationAndMediaSchemas(hasVideoContext: hasVideoContext))
+    list.append(contentsOf: extendedBiliSchemas())
+    return list
+  }
 
+  private static func stringArrayProp(_ description: String) -> AgentJSONValue {
+    .object([
+      "type": .string("array"),
+      "items": .object(["type": .string("string")]),
+      "description": .string(description),
+    ])
+  }
+
+  private static func settingsAndSystemSchemas() -> [AgentToolSchema] {
+    let changeItemProps: [String: AgentJSONValue] = [
+      "key": prop("string", "设置项 key，如 appearance、appearance.pureBlack、display.force120、play.rate、sponsor.enabled、dm.opacity"),
+      "value": .object(["description": .string("新值（布尔、数字或字符串，如 true、1.5、\"dark\"、\"粉红色\"）")]),
+    ]
+    let changeItemSchema: AgentJSONValue = .object([
+      "type": .string("object"),
+      "properties": .object(changeItemProps),
+      "required": .array([.string("key"), .string("value")]),
+    ])
+    let changesProp: AgentJSONValue = .object([
+      "type": .string("array"),
+      "description": .string("要修改的设置项数组，支持一次同时改多项"),
+      "items": changeItemSchema,
+    ])
+
+    var list: [AgentToolSchema] = []
     list.append(schema(
       name: "list_app_settings",
       description: "查询轻哩 App 所有可配置设置项的精确 key、当前值与允许值（覆盖外观主题、导航动效、120Hz、播放画质倍速、详情手势、空降助手、弹幕样式过滤、推荐/评论/动态过滤、搜索提醒、网络系统共 105+ 项）。修改任何设置前可先用此工具查清 key。",
@@ -51,41 +81,38 @@ extension AgentTools {
         "query": prop("string", "可选关键词搜索（中英文均可，如「纯黑」「120Hz」「倍速」「弹幕」「dock」「空降」）"),
         "limit": prop("integer", "可选最大返回条数，默认 50"),
       ], required: []))
-
     list.append(schema(
       name: "update_app_settings",
       description: "立即批量修改一项或多项轻哩 App 设置（实时生效，且会在对话中生成可一键撤销的变更卡片）。请先确保 key 与 value 符合 list_app_settings 的规范。",
-      properties: [
-        "changes": .object([
-          "type": .string("array"),
-          "description": .string("要修改的设置项数组，支持一次同时改多项"),
-          "items": .object([
-            "type": .string("object"),
-            "properties": .object([
-              "key": prop("string", "设置项 key，如 appearance、appearance.pureBlack、display.force120、play.rate、sponsor.enabled、dm.opacity"),
-              "value": .object(["description": .string("新值（布尔、数字或字符串，如 true、1.5、\"dark\"、\"粉红色\"）")]),
-            ]),
-            "required": .array([.string("key"), .string("value")]),
-          ]),
-        ]),
-      ], required: ["changes"]))
-
+      properties: ["changes": changesProp],
+      required: ["changes"]))
     list.append(schema(
       name: "reset_app_settings",
       description: "将指定的一个或多个 App 设置项恢复为出厂默认值（同样支持一键撤销）。",
-      properties: [
-        "keys": .object([
-          "type": .string("array"),
-          "items": .object(["type": .string("string")]),
-          "description": .string("要恢复默认的设置 key 数组"),
-        ]),
-      ], required: ["keys"]))
-
+      properties: ["keys": stringArrayProp("要恢复默认的设置 key 数组")],
+      required: ["keys"]))
     list.append(schema(
       name: "get_app_state",
       description: "读取轻哩 App 当前全局运行状态：所在标签页、登录账号列表、当前播放的视频及进度、定时关闭倒计时、听视频队列、图片缓存占用以及常用核心设置快照。",
       properties: [:], required: []))
+    list.append(schema(
+      name: "manage_accounts",
+      description: "查看本机已登录保存的所有 B 站账号，或在已保存账号及游客模式之间直接切换。",
+      properties: [
+        "action": prop("string", "list(列出所有账号) 或 switch(切换账号)"),
+        "target": prop("string", "action=switch 时填写目标账号 UID、昵称关键词，或 guest(切换游客模式)"),
+      ], required: ["action"]))
+    list.append(schema(
+      name: "clear_app_cache",
+      description: "清理轻哩本地缓存数据，支持清空搜索历史、清理图片缓存，或全部清理。",
+      properties: [
+        "scope": prop("string", "search_history(搜索历史)、image_cache(图片缓存) 或 all(两者全部清理)"),
+      ], required: ["scope"]))
+    return list
+  }
 
+  private static func navigationAndMediaSchemas(hasVideoContext: Bool) -> [AgentToolSchema] {
+    var list: [AgentToolSchema] = []
     list.append(schema(
       name: "navigate_app",
       description: "接管 App 导航：切换底部主标签页、返回首页、打开指定设置或功能页面，或直接跳转到视频(BV号)/UP主空间(mid)/直播间(room_id)/搜索/排行榜/B站链接。",
@@ -93,7 +120,6 @@ extension AgentTools {
         "target": prop("string", "目标页面或动作：home(首页)、dynamics(动态)、mine(我的)、return_home(返回首页)、settings(设置)、appearance_settings(外观设置)、playback_settings(播放设置)、danmaku_settings(弹幕设置)、content_settings(内容浏览设置)、search_notice_settings(搜索提醒设置)、account_privacy_settings(账号隐私设置)、storage_backup_settings(存储备份设置)、network_support_settings(网络支持设置)、about_settings(关于)、agent_settings(Agent设置)、account_management(账号管理)、listen(听视频)、inbox(消息中心)、watch_later(稍后再看)、favorites(收藏夹)、history(历史记录)、downloads(离线缓存)、login(扫码登录)、ranking(全站排行)、live_directory(直播广场)、search(搜索)、video(打开视频)、creator(打开UP主空间)、live_room(打开直播间)、url(打开任意B站链接)"),
         "value": prop("string", "当 target 为 video(BV号)、creator(UP主UID)、live_room(房间号)、search(搜索词)、url(链接) 时填写的目标值"),
       ], required: ["target"]))
-
     list.append(schema(
       name: "control_player",
       description: hasVideoContext
@@ -103,7 +129,6 @@ extension AgentTools {
         "action": prop("string", "操作类型：status(查询状态)、play(播放)、pause(暂停)、toggle(切换播放暂停)、seek(跳到指定秒数)、seek_relative(快进/快退秒数)、set_rate(设倍速)、mute(静音)、unmute(取消静音)、set_volume(设音量0-1或0-100)、toggle_danmaku(开关弹幕)、list_subtitles(列出字幕轨)、select_subtitle(切换或关闭字幕)、switch_quality(切换画质)、fullscreen(进入全屏)、exit_fullscreen(退出全屏)、reload(重新加载流)、switch_part(切换分P)"),
         "value": prop("string", "参数值：seek/seek_relative 填秒数(如 120 或 -15)；set_rate 填倍速(如 1.5)；set_volume 填 0~1 或 0~100；toggle_danmaku 填 true/false；select_subtitle 填字幕名或 off；switch_quality 填画质名或ID(如 4K、1080P、最高、80)；switch_part 填分P序号/标题/next/prev"),
       ], required: ["action"]))
-
     list.append(schema(
       name: "manage_sleep_timer",
       description: "查询、设置或取消 App 的「定时关闭（睡眠定时）」功能。",
@@ -113,35 +138,19 @@ extension AgentTools {
         "after_item": prop("boolean", "可选，true 表示倒计时结束后播完当前视频再执行动作，默认 false"),
         "finish_action": prop("string", "可选，到期动作：pause(暂停播放，默认)、home(返回首页)、quit(退出应用)"),
       ], required: ["action"]))
-
     list.append(schema(
       name: "control_listen_queue",
       description: "全面控制轻哩的「听视频（纯音频后台播放）」队列：查看队列、播放/恢复、暂停、切下一首/上一首、调节听视频倍速、清空并停止，或添加新视频。",
       properties: [
         "action": prop("string", "status(查看队列)、play(播放/恢复)、pause(暂停)、next(下一首)、previous(上一首)、set_speed(设倍速0.5-2.0)、clear(停止并清空队列)、enqueue(加入视频)"),
         "speed": prop("number", "action=set_speed 时的倍速（0.5~2.0）"),
-        "bvids": .object([
-          "type": .string("array"),
-          "items": .object(["type": .string("string")]),
-          "description": .string("action=enqueue 时的视频 BV 号数组"),
-        ]),
+        "bvids": stringArrayProp("action=enqueue 时的视频 BV 号数组"),
       ], required: ["action"]))
+    return list
+  }
 
-    list.append(schema(
-      name: "manage_accounts",
-      description: "查看本机已登录保存的所有 B 站账号，或在已保存账号及游客模式之间直接切换。",
-      properties: [
-        "action": prop("string", "list(列出所有账号) 或 switch(切换账号)"),
-        "target": prop("string", "action=switch 时填写目标账号 UID、昵称关键词，或 guest(切换游客模式)"),
-      ], required: ["action"]))
-
-    list.append(schema(
-      name: "clear_app_cache",
-      description: "清理轻哩本地缓存数据，支持清空搜索历史、清理图片缓存，或全部清理。",
-      properties: [
-        "scope": prop("string", "search_history(搜索历史)、image_cache(图片缓存) 或 all(两者全部清理)"),
-      ], required: ["scope"]))
-
+  private static func extendedBiliSchemas() -> [AgentToolSchema] {
+    var list: [AgentToolSchema] = []
     list.append(schema(
       name: "get_dynamics_feed",
       description: "读取当前登录账号的关注动态流（或指定 UP 主的空间动态），带视频的动态会附带原生视频卡片。",
@@ -150,7 +159,6 @@ extension AgentTools {
         "mid": prop("integer", "可选，查看指定 UP 主 UID 的空间动态"),
         "limit": prop("integer", "可选，返回条数，默认 10，最多 20"),
       ], required: []))
-
     list.append(schema(
       name: "get_live_rooms",
       description: "获取 B 站当前推荐直播间列表，便于挑选并帮用户直接打开直播间。",
@@ -158,7 +166,6 @@ extension AgentTools {
         "page": prop("integer", "页码，默认 1"),
         "limit": prop("integer", "返回条数，默认 10，最多 20"),
       ], required: []))
-
     list.append(schema(
       name: "get_user_relations",
       description: "查看当前登录账号的关注列表或粉丝列表，支持按关键词搜索已关注的 UP 主。",
@@ -167,7 +174,6 @@ extension AgentTools {
         "keyword": prop("string", "可选，在已关注 UP 主中按昵称搜索"),
         "page": prop("integer", "页码，默认 1"),
       ], required: []))
-
     list.append(schema(
       name: "coin_video",
       description: "给指定视频投 1 或 2 个硬币（可选同时点赞）。投币不可撤销，会按安全模式向用户展示确认。",
@@ -176,14 +182,12 @@ extension AgentTools {
         "count": prop("integer", "投币数量：1 或 2，默认 1"),
         "with_like": prop("boolean", "是否同时点赞，默认 true"),
       ], required: []))
-
     list.append(schema(
       name: "triple_like_video",
       description: "对指定视频执行「一键三连」（点赞 + 投币 + 收藏）。会按安全模式向用户展示确认。",
       properties: [
         "bvid": prop("string", "目标视频 BV 号（当前视频页可省略）"),
       ], required: []))
-
     list.append(schema(
       name: "manage_follow",
       description: "关注、取消关注、拉黑或取消拉黑指定 UP 主（支持安全确认与一键撤销）。",
@@ -192,7 +196,6 @@ extension AgentTools {
         "name": prop("string", "可选，UP 主昵称用于展示确认"),
         "action": prop("string", "follow(关注)、unfollow(取消关注)、block(拉黑)、unblock(取消拉黑)"),
       ], required: ["mid", "action"]))
-
     list.append(schema(
       name: "post_comment",
       description: "在指定视频评论区发表评论或回复某条评论（发送前会向用户展示完整文案确认）。",
@@ -202,7 +205,6 @@ extension AgentTools {
         "root_rpid": prop("integer", "可选，回复楼中楼时的根评论 ID"),
         "parent_rpid": prop("integer", "可选，回复目标评论 ID"),
       ], required: ["message"]))
-
     list.append(schema(
       name: "send_danmaku",
       description: "向当前或指定视频发送一条实时弹幕（发送前会向用户展示弹幕文本与时间点确认）。",
@@ -212,19 +214,13 @@ extension AgentTools {
         "seconds": prop("number", "可选，弹幕出现时间（秒）；默认当前播放进度"),
         "mode": prop("string", "可选，scroll(滚动，默认)、top(顶部)、bottom(底部)"),
       ], required: ["text"]))
-
     list.append(schema(
       name: "manage_history",
       description: "管理 B 站云端观看历史：暂停记录、恢复记录（可撤销）或删除指定视频的历史记录。",
       properties: [
         "action": prop("string", "pause(暂停记录观看历史)、resume(恢复记录观看历史)、delete(删除指定视频历史)"),
-        "bvids": .object([
-          "type": .string("array"),
-          "items": .object(["type": .string("string")]),
-          "description": .string("action=delete 时要从历史中删除的 BV 号列表"),
-        ]),
+        "bvids": stringArrayProp("action=delete 时要从历史中删除的 BV 号列表"),
       ], required: ["action"]))
-
     list.append(schema(
       name: "create_favorite_folder",
       description: "为当前账号创建一个新的 B 站收藏夹。",
@@ -233,7 +229,6 @@ extension AgentTools {
         "intro": prop("string", "可选，收藏夹简介"),
         "is_private": prop("boolean", "可选，true 为私密收藏夹，默认 false（公开）"),
       ], required: ["title"]))
-
     return list
   }
 
@@ -464,32 +459,36 @@ extension AgentTools {
       bridge.openLink(link)
       return AgentToolExecutionResult(output: "已打开链接目标：\(value)。", preview: "已打开目标页")
     default:
-      let screenMap: [String: AgentModalScreen] = [
-        "settings": .settings, "设置": .settings,
-        "agent_settings": .agentSettings, "agent设置": .agentSettings,
-        "appearance_settings": .appearanceSettings, "外观设置": .appearanceSettings,
-        "playback_settings": .playbackSettings, "播放设置": .playbackSettings,
-        "danmaku_settings": .danmakuSettings, "弹幕设置": .danmakuSettings,
-        "content_settings": .contentSettings, "内容设置": .contentSettings,
-        "search_notice_settings": .searchNoticeSettings, "搜索提醒设置": .searchNoticeSettings,
-        "account_privacy_settings": .accountPrivacySettings, "账号隐私设置": .accountPrivacySettings,
-        "storage_backup_settings": .storageBackupSettings, "存储备份设置": .storageBackupSettings,
-        "network_support_settings": .networkSupportSettings, "网络支持设置": .networkSupportSettings,
-        "about_settings": .aboutSettings, "关于": .aboutSettings,
-        "account_management": .accountManagement, "账号管理": .accountManagement,
-        "listen": .listen, "听视频": .listen,
-        "inbox": .inbox, "消息": .inbox, "消息中心": .inbox,
-        "watch_later": .watchLater, "稍后再看": .watchLater,
-        "favorites": .favorites, "收藏": .favorites, "收藏夹": .favorites,
-        "history": .history, "历史": .history, "历史记录": .history,
-        "downloads": .downloads, "离线": .downloads, "离线缓存": .downloads,
-        "login": .login, "登录": .login,
-      ]
-      guard let screen = screenMap[target] else {
+      guard let screen = resolveModalScreen(target) else {
         throw ServiceError("未知跳转目标「\(target)」")
       }
       bridge.openScreen(screen)
       return AgentToolExecutionResult(output: "已为你打开「\(screen.title)」。", preview: "打开\(screen.title)")
+    }
+  }
+
+  private static func resolveModalScreen(_ target: String) -> AgentModalScreen? {
+    switch target {
+    case "settings", "设置": return .settings
+    case "agent_settings", "agent设置": return .agentSettings
+    case "appearance_settings", "外观设置": return .appearanceSettings
+    case "playback_settings", "播放设置": return .playbackSettings
+    case "danmaku_settings", "弹幕设置": return .danmakuSettings
+    case "content_settings", "内容设置": return .contentSettings
+    case "search_notice_settings", "搜索提醒设置": return .searchNoticeSettings
+    case "account_privacy_settings", "账号隐私设置": return .accountPrivacySettings
+    case "storage_backup_settings", "存储备份设置": return .storageBackupSettings
+    case "network_support_settings", "网络支持设置": return .networkSupportSettings
+    case "about_settings", "关于": return .aboutSettings
+    case "account_management", "账号管理": return .accountManagement
+    case "listen", "听视频": return .listen
+    case "inbox", "消息", "消息中心": return .inbox
+    case "watch_later", "稍后再看": return .watchLater
+    case "favorites", "收藏", "收藏夹": return .favorites
+    case "history", "历史", "历史记录": return .history
+    case "downloads", "离线", "离线缓存": return .downloads
+    case "login", "登录": return .login
+    default: return nil
     }
   }
 
