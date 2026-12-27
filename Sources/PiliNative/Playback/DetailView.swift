@@ -82,6 +82,8 @@ struct DetailView: View {
   @State private var listen = false
   @State private var listenHandoff: UUID?
   @State private var sponsorPanel = false
+  @State private var agentSheet = false
+  @State private var agentInitialPrompt: String?
   /// Whether the intro is open, read by the intro itself (see IntroExpansion).
   @State private var intro = IntroExpansion()
   private var introExpanded: Bool { intro.open }
@@ -303,6 +305,11 @@ struct DetailView: View {
     return PlayerChromeSlots(
       headerTrailing: AnyView(
         HStack(spacing: 0) {
+          Button {
+            TouchFeedback.light()
+            agentInitialPrompt = nil
+            agentSheet = true
+          } label: { PlayerGlyph(symbol: "sparkles") }.accessibilityLabel("AI 助手")
           if let detail, let cid {
             Button {
               let time = model.seconds
@@ -518,6 +525,14 @@ struct DetailView: View {
     a.danmakuSettings = { bulletSettings = true }
     if sponsorEnabled { a.sponsor = { sponsorPanel = true } }
     a.reload = { retryPlayback += 1 }
+    a.agent = {
+      agentInitialPrompt = nil
+      agentSheet = true
+    }
+    a.agentSummarize = {
+      agentInitialPrompt = "请读取这个视频的字幕（若无字幕则结合简介和热门评论），帮我总结核心要点并列出带 [MM:SS] 时间戳的分段大纲。"
+      agentSheet = true
+    }
     return a
   }
   /// Tab bar accessory, as in the original client: one grey pill — "点我发弹幕", then the
@@ -829,9 +844,22 @@ struct DetailView: View {
           }
         }
       }
+      .piliSheet(isPresented: $agentSheet, onDismiss: { agentInitialPrompt = nil }) {
+        AgentChatView(
+          videoContext: AgentVideoContext(
+            video: video,
+            cid: cid,
+            model: model,
+            accountID: accounts.state.active,
+            seek: { model.seek($0) }),
+          isSheet: true,
+          initialPrompt: agentInitialPrompt)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+      }
       .modifier(VideoPageAppearance()).modifier(PlaybackEdgeInsets())
       .onAppear { if brightness == nil { brightness = WindowMetrics.brightness } }
-      .videoPageNavigation(stopOnDisappear: !theater && !sponsorPanel && !playbackOptions && !danmakuList && !listen) {
+      .videoPageNavigation(stopOnDisappear: !theater && !sponsorPanel && !playbackOptions && !danmakuList && !listen && !agentSheet) {
         model.leavePlaybackPage()
         if let brightness { WindowMetrics.brightness = brightness }
         brightness = nil

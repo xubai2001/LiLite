@@ -11,6 +11,8 @@ struct ArchiveMoreActions {
   var danmakuSettings: (() -> Void)? = nil
   var sponsor: (() -> Void)? = nil
   var reload: (() -> Void)? = nil
+  var agent: (() -> Void)? = nil
+  var agentSummarize: (() -> Void)? = nil
 }
 
 /// The original's player 更多 sheet (header_control showSettingSheet): one list of icon rows —
@@ -115,7 +117,9 @@ struct ArchivePlaybackOptions: View {
             }
             if allowSummary {
               NavigationLink {
-                VideoSummaryView(video: video, cid: cid, jump: { model.seek($0) })
+                VideoSummaryView(
+                  video: video, cid: cid, jump: { model.seek($0) },
+                  fallbackAgent: (actions.agentSummarize ?? actions.agent).map { open in { close(open) } })
               } label: { label("text.quote", "视频总结") }
             }
           }
@@ -162,6 +166,9 @@ struct ArchivePlaybackOptions: View {
   private var chips: some View {
     ScrollView(.horizontal, showsIndicators: false) {
       HStack(spacing: 10) {
+        if let openAgent = actions.agent {
+          Button { close(openAgent) } label: { ArchiveToolChip(title: "AI 助手", symbol: "sparkles") }
+        }
         if let listen = actions.listen {
           Button { close(listen) } label: { ArchiveToolChip(title: "听视频", symbol: "headphones") }
         }

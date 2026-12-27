@@ -1,0 +1,149 @@
+name: Build iOS IPA (iOS 26+)
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "fix/**"
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: "Build configuration passed to build.sh"
+        required: true
+        default: "release"
+        type: choice
+        options:
+          - release
+          - release-personal
+          - debug
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ipa:
+    name: Build Unsigned IPA (${{ inputs.build_mode || 'release' }})
+    runs-on: xcode-27
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect Xcode & SDK environment
+        run: |
+          echo "Selected Xcode: $(xcode-select -p)"
+          xcodebuild -version
+          echo "iPhoneOS SDK: $(xcrun --sdk iphoneos --show-sdk-version) ($(xcrun --sdk iphoneos --show-sdk-path))"
+          ls -d /Applications/Xcode*.app || true
+
+      - name: Install native MediaKit build tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          export PATH="/opt/homebrew/bin:$PATH"
+          missing=()
+          command -v meson >/dev/null 2>&1 || missing+=(meson)
+          command -v ninja >/dev/null 2>&1 || missing+=(ninja)
+          command -v pkg-config >/dev/null 2>&1 || missing+=(pkg-config)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            brew install "${missing[@]}"
+          fi
+          meson --version
+          ninja --version
+          pkg-config --version
+
+      - name: Restore MediaKit native C libraries cache
+        id: cache-mediakit
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/piliplus-native/tools
+          key: mediakit-ios-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('MediaKit/build-*', 'MediaKit/patches/**') }}
+          restore-keys: |
+            mediakit-ios-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Restore Firebase SDK archive cache
+        id: cache-firebase
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/lilite-firebase
+          key: firebase-sdk-${{ hashFiles('Tools/firebase_sdk.py') }}
+
+      - name: Restore SwiftPM source packages cache
+        id: cache-spm
+        uses: actions/cache/restore@v4
+        with:
+          path: build/DerivedData/SourcePackages
+          key: spm-${{ runner.os }}-${{ hashFiles('Package.swift', 'Wire/Package.swift', 'ArchiveKit/Package.swift', 'ColorKit/Package.swift', 'MediaKit/Package.swift') }}
+          restore-keys: |
+            spm-${{ runner.os }}-
+
+      - name: Build and verify unsigned IPA
+        id: build
+        env:
+          BUILD_MODE: ${{ inputs.build_mode || 'release' }}
+        run: |
+          CPUS=$(sysctl -n hw.ncpu)
+          export PILI_MEDIA_JOBS="$CPUS"
+          export PILI_SUBTITLE_JOBS="$CPUS"
+          export PILI_MPV_JOBS="$CPUS"
+          case "$BUILD_MODE" in
+            release)          bash ./build.sh --release ;;
+            release-personal) bash ./build.sh --release-personal ;;
+            debug)            bash ./build.sh ;;
+            *) echo "Unknown BUILD_MODE: $BUILD_MODE" >&2; exit 2 ;;
+          esac
+          ls -lh dist/
+
+      - name: Check native dependency outputs for caching
+        if: always()
+        id: deps-ready
+        run: |
+          if [ -f MediaKit/Vendor/PiliMediaVendor.xcframework/Info.plist ]; then
+            echo "mediakit=true" >> "$GITHUB_OUTPUT"
+          fi
+          if ls ~/.cache/lilite-firebase/Firebase-*.zip >/dev/null 2>&1; then
+            echo "firebase=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -d build/DerivedData/SourcePackages ]; then
+            echo "spm=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save MediaKit cache
+        if: always() && steps.cache-mediakit.outputs.cache-hit != 'true' && steps.deps-ready.outputs.mediakit == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/piliplus-native/tools
+          key: ${{ steps.cache-mediakit.outputs.cache-primary-key }}
+
+      - name: Save Firebase SDK cache
+        if: always() && steps.cache-firebase.outputs.cache-hit != 'true' && steps.deps-ready.outputs.firebase == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/lilite-firebase
+          key: ${{ steps.cache-firebase.outputs.cache-primary-key }}
+
+      - name: Save SwiftPM packages cache
+        if: always() && steps.cache-spm.outputs.cache-hit != 'true' && steps.deps-ready.outputs.spm == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/DerivedData/SourcePackages
+          key: ${{ steps.cache-spm.outputs.cache-primary-key }}
+
+      - name: Upload IPA & dSYM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiLite-iOS26-${{ inputs.build_mode || 'release' }}-unsigned
+          path: |
+            dist/*.ipa
+            dist/*.dSYM.zip
+          if-no-files-found: error
+          retention-days: 30

@@ -300,6 +300,7 @@ struct SettingsView: View {
           NavigationLink { DeferredPage { SpeedSettings() } } label: { Label("自定义播放倍速", systemImage: "dial.medium.fill").labelStyle(SettingsIconLabelStyle(color: .orange)) }.settingAnchor("SettingsView/自定义播放倍速")
           Toggle(isOn: $remember) { Label("记住播放进度", systemImage: "bookmark.fill").labelStyle(SettingsIconLabelStyle(color: .blue)) }.settingAnchor("SettingsView/记住播放进度")
           NavigationLink { DeferredPage { SponsorSettings() } } label: { Label("空降助手", systemImage: "forward.end.fill").labelStyle(SettingsIconLabelStyle(color: .purple)) }.settingAnchor("SettingsView/空降助手")
+          NavigationLink { DeferredPage { AgentSettingsView() } } label: { Label("AI Agent 助手", systemImage: "sparkles").labelStyle(SettingsIconLabelStyle(color: .indigo)) }
         }
         Section("弹幕") {
           Toggle(isOn: $dm) { Label("显示弹幕", systemImage: "text.bubble.fill").labelStyle(SettingsIconLabelStyle(color: .teal)) }.settingAnchor("SettingsView/显示弹幕")

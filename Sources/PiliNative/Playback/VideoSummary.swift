@@ -9,6 +9,7 @@ struct VideoSummary: Decodable {
 }
 struct VideoSummaryView: View {
   let video: Video, cid: Int64, jump: (Double) -> Void
+  var fallbackAgent: (() -> Void)? = nil
   @State private var result: VideoSummary?
   @State private var loading = true
   @State private var error: String?
@@ -24,9 +25,24 @@ struct VideoSummaryView: View {
         } else if let error {
           ContentUnavailableView {
             Label("总结未能载入", systemImage: "sparkles")
-          } description: { Text(error) } actions: { Button("重试") { attempt += 1 } }
+          } description: { Text(error) } actions: {
+            Button("重试") { attempt += 1 }
+            if let fallbackAgent {
+              Button("改用 AI Agent 总结") { fallbackAgent() }
+                .piliGlassButton(prominent: true)
+            }
+          }
         } else if (result?.summary ?? "").isEmpty && (result?.outline ?? []).isEmpty {
-          ContentUnavailableView("这个视频暂无总结", systemImage: "sparkles")
+          ContentUnavailableView {
+            Label("这个视频暂无官方总结", systemImage: "sparkles")
+          } description: {
+            if fallbackAgent != nil { Text("可以让内置 AI Agent 读取字幕或评论来生成带时间戳总结") }
+          } actions: {
+            if let fallbackAgent {
+              Button("用 AI Agent 生成总结") { fallbackAgent() }
+                .piliGlassButton(prominent: true)
+            }
+          }
         } else {
           if let text = result?.summary, !text.isEmpty {
             VStack(alignment: .leading, spacing: 8) {

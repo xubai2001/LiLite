@@ -125,6 +125,9 @@ struct ProfileView: View {
   @ViewBuilder private var libraryLinks: some View {
     let layout = NavigationLayout.read(pageLayout)
     Section("资料库") {
+      NavigationLink { DeferredPage { AgentChatView() } } label: {
+        SettingsRowLabel(title: "AI Agent 助手", symbol: "sparkles", color: .purple)
+      }
       NavigationLink { DeferredPage { ListenView() } } label: {
         SettingsRowLabel(title: "听视频", symbol: "headphones", color: .pink)
       }
