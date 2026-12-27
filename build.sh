@@ -107,6 +107,9 @@ if [[ $discovery == personal ]]; then
   /usr/bin/python3 "$root/Tools/personal_profile.py" "$staging"
 fi
 settings=(INFOPLIST_FILE="$staging/Resources/Info.plist" CODE_SIGN_ENTITLEMENTS="$staging/Resources/PiliPlus.entitlements")
+if [[ ${PILI_FAST_BUILD:-0} == 1 ]]; then
+  settings+=(SWIFT_COMPILATION_MODE=singlefile)
+fi
 if [[ $signed == 1 ]]; then
   team=${PILI_TEAM:?Set PILI_TEAM to your Apple team ID and sign in to Xcode (Settings > Accounts)}
   # Personal-team builds keep the identifier of the app already installed on the phone.

@@ -3,10 +3,9 @@ import PackageDescription
 import Foundation
 
 // Built by LiLite.xcodeproj (the app target) for iphoneos or iphonesimulator; see build.sh.
-// Development device builds (`build.sh --sign-dev`) keep -O but compile in parallel batches and
-// incrementally instead of one single-threaded whole-module job; delivery builds are unchanged.
-let fastBuild = ProcessInfo.processInfo.environment["PILI_FAST_BUILD"] == "1"
-let developmentFlags: [SwiftSetting] = fastBuild ? [.unsafeFlags(["-no-whole-module-optimization"])] : []
+// Parallel -O compilation (`PILI_FAST_BUILD=1`) is controlled via `SWIFT_COMPILATION_MODE=singlefile`
+// in build.sh so Xcode's build service and swiftc agree on dependency outputs.
+let developmentFlags: [SwiftSetting] = []
 
 // `build.sh --prepare` packs Firebase's official static frameworks (device + simulator slices)
 // into static-library XCFrameworks in FirebaseSDK/xcframeworks (Tools/firebase_sdk.py); each one
