@@ -11,26 +11,27 @@ struct SettingsRowLabel: View {
 struct SettingsIconLabelStyle: LabelStyle {
   var color: Color = .gray
   func makeBody(configuration: Configuration) -> some View {
-    HStack(spacing: 11) {
-      configuration.icon.font(.system(size: 13.5, weight: .semibold))
-        .foregroundStyle(.white).frame(width: 26, height: 26)
-        .iconGradient(color, cornerRadius: 7)
+    HStack(spacing: 12) {
+      configuration.icon.font(.system(size: 15, weight: .semibold))
+        .foregroundStyle(.white).frame(width: 28, height: 28)
+        .iconGradient(color, cornerRadius: 7.5)
         .accessibilityHidden(true)
-      configuration.title.font(.subheadline).foregroundStyle(.primary)
+      configuration.title.font(.body).foregroundStyle(.primary)
     }
+    .padding(.vertical, 1)
   }
 }
 
 extension View {
-  /// Compact vertical rhythm for Settings and Profile grouped lists on iOS 26.
+  /// Balanced vertical rhythm for Settings and Profile grouped lists on iOS 26.
   func piliCompactSettingsList() -> some View {
     self
-      .environment(\.defaultMinListRowHeight, 36)
-      .listSectionSpacing(12)
+      .environment(\.defaultMinListRowHeight, 46)
+      .listSectionSpacing(18)
   }
-  /// Tighter vertical padding on standard list rows.
+  /// Comfortable vertical padding on standard list rows (slimmer than iOS 26 default without feeling cramped).
   func piliCompactRowInsets() -> some View {
-    listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+    listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
   }
 }
 

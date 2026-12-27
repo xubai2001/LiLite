@@ -44,6 +44,7 @@ struct MotionProbe: UIViewControllerRepresentable {
   final class Probe: UIViewController {
     override func loadView() { view = UIView(); view.isUserInteractionEnabled = false }
     override func didMove(toParent parent: UIViewController?) { super.didMove(toParent: parent); attach() }
+    override func viewWillAppear(_ animated: Bool) { super.viewWillAppear(animated); attach() }
     override func viewDidAppear(_ animated: Bool) { super.viewDidAppear(animated); attach() }
     func attach() {
       guard isViewLoaded, view.window != nil, let nav = navigationController else { return }
@@ -67,11 +68,15 @@ private let debugAnimationSpeed = ProcessInfo.processInfo.environment["PILI_ANIM
   private static var hooked = Set<ObjectIdentifier>()
   private static let refreshed = NSHashTable<UINavigationController>.weakObjects()
   private static var scrollKey: UInt8 = 0
+  private static var backSwipeKey: UInt8 = 0
   static func install(_ nav: UINavigationController) {
-    guard let delegate = nav.delegate, !(delegate is LeadingPopTransition) else { return }
     if objc_getAssociatedObject(nav, &scrollKey) == nil {
       objc_setAssociatedObject(nav, &scrollKey, ScrollRebound(host: nav.view), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
     }
+    if objc_getAssociatedObject(nav, &backSwipeKey) == nil {
+      objc_setAssociatedObject(nav, &backSwipeKey, StackBackSwipe(nav: nav), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    }
+    guard let delegate = nav.delegate, !(delegate is LeadingPopTransition) else { return }
     guard let type = object_getClass(delegate) else { return }
     if hooked.insert(ObjectIdentifier(type)).inserted { hook(type) }
     // UIKit may have noted what the delegate answers when it was set: set it again once.

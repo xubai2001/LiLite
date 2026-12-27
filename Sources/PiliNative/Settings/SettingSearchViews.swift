@@ -43,8 +43,8 @@ struct NativeSettingsResults: View {
                 }
             }
           } label: {
-            VStack(alignment: .leading, spacing: 2) {
-              Text(item.title).font(.subheadline)
+            VStack(alignment: .leading, spacing: 3) {
+              Text(item.title).font(.body)
               Text(target.hint.map { item.section + " · " + $0 } ?? item.section).font(.caption).foregroundStyle(.secondary)
             }
           }

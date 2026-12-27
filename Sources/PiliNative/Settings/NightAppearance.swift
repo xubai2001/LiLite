@@ -77,20 +77,20 @@ struct NightSettings: View {
   @AppStorage("images.nightTint") private var tint = NightAppearance.white
   @AppStorage("ui.toastOpacity") private var opacity = 1.0
   var body: some View {
-    Toggle(isOn: $pure) { Text("深色模式使用纯黑背景").font(.subheadline) }
+    Toggle(isOn: $pure) { Text("深色模式使用纯黑背景").font(.body) }
       .settingAnchor("SettingsView/深色模式使用纯黑背景").piliCompactRowInsets()
     Toggle(
       isOn: Binding(
         get: { tint != NightAppearance.white },
         set: { tint = $0 ? NightAppearance.defaultTint : NightAppearance.white })
-    ) { Text("深色模式调暗网络图片").font(.subheadline) }
+    ) { Text("深色模式调暗网络图片").font(.body) }
       .settingAnchor("SettingsView/深色模式调暗网络图片").piliCompactRowInsets()
     if tint != NightAppearance.white {
       ColorPicker(
         selection: Binding(
           get: { NightAppearance.rgb(tint).opacity(NightAppearance.components(tint).a) },
           set: { if let v = NightAppearance.pack($0) { tint = v } }), supportsOpacity: true
-      ) { Text("图片叠加色").font(.subheadline) }
+      ) { Text("图片叠加色").font(.body) }
         .settingAnchor("SettingsView/图片叠加色").piliCompactRowInsets()
     }
     SettingSlider(title: "提示不透明度", value: $opacity, range: 0...1, step: 0.1)

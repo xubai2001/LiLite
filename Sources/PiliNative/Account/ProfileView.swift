@@ -182,12 +182,12 @@ struct AccountManagementView: View {
             Button {
               Task { await accounts.select(a.id) }
             } label: {
-              HStack(spacing: 11) {
+              HStack(spacing: 12) {
                 Image(systemName: "person.crop.circle.fill").font(.title3).foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                   Text(a.id == profile.map({ String($0.mid) }) ? (profile?.uname ?? a.label) : a.label)
-                    .font(.subheadline).foregroundStyle(.primary)
-                  Text("UID " + a.id).font(.caption2).foregroundStyle(.secondary)
+                    .font(.body).foregroundStyle(.primary)
+                  Text("UID " + a.id).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 if a.id == accounts.state.active {
