@@ -47,7 +47,7 @@ struct NavigationLayoutPanel: View {
       } header: {
         Text("滚动时收起")
       } footer: {
-        Text("底部导航栏使用系统标签栏，向下滚动时缩小为悬浮按钮。")
+        Text("底部导航栏使用系统标签栏，向上滑动时缩小为悬浮按钮，向下滑动时自动展开。")
       }.settingAnchor("NavigationLayoutPanel/滚动时收起")
       Section {
         ForEach(draft.tabs) { t in

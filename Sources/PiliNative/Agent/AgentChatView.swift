@@ -212,6 +212,9 @@ struct AgentChatView: View {
                 onApplySkipSegments: { cardID in
                   runner.applySkipSegmentsCard(messageID: message.id, cardID: cardID)
                 },
+                onUndoSettings: { cardID, receiptID in
+                  runner.undoSettingsChange(messageID: message.id, cardID: cardID, receiptID: receiptID)
+                },
                 onApproveAction: { actionID in
                   runner.approveAction(messageID: message.id, actionID: actionID)
                 },
@@ -264,8 +267,8 @@ struct AgentChatView: View {
         }
         Text(
           videoContext != nil
-            ? "可以直接读取当前视频字幕、弹幕、评论与画面帧，支持时间戳跳转和 AI 识别恰饭广告。"
-            : "可以帮你搜视频、看热门、查评论和字幕、整理稍后再看与收藏夹、编排听视频队列。"
+            ? "可以直接读取当前视频字幕、弹幕、评论与画面帧，支持实时控制播放、画质字幕、时间戳跳转与 AI 跳广告。"
+            : "一句话接管轻哩：自动修改 100+ 项软件设置、跳转任意页面、控播放器/定时关闭/听视频，以及搜视频、看动态与管理 B 站账号数据。"
         )
         .font(.subheadline)
         .foregroundStyle(.secondary)
@@ -282,7 +285,7 @@ struct AgentChatView: View {
       .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 
       VStack(alignment: .leading, spacing: 8) {
-        Text("快捷提问").font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.leading, 4)
+        Text("快捷指令").font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.leading, 4)
         ForEach(quickPrompts, id: \.title) { preset in
           Button {
             TouchFeedback.light()
@@ -358,25 +361,25 @@ struct AgentChatView: View {
     } else {
       return [
         QuickPrompt(
-          title: "看看今天 B 站热门有什么",
-          subtitle: "拉取全站热门视频并按主题分类推荐",
-          prompt: "帮我看看现在 B 站全站热门前 8 个视频，按类型简单归纳一下，推荐 2-3 个最值得看的。",
+          title: "一键调成最佳观影配置",
+          subtitle: "开启 120Hz、空降助手、自动后台播放与纯黑深色",
+          prompt: "请帮我把应用设置成最佳观影体验：开启强制 120Hz 高刷新率、开启空降助手自动跳过广告、开启后台继续播放、开启弹幕合并重复刷屏并将弹幕不透明度调到 0.75。",
+          symbol: "slider.horizontal.3", color: .indigo, attachFrame: false),
+        QuickPrompt(
+          title: "检查当前软件状态与设置",
+          subtitle: "查看账号、缓存占用、定时关闭及核心播放配置",
+          prompt: "帮我检查一下轻哩当前的全局运行状态、登录账号、本地缓存大小和核心播放/外观设置。",
+          symbol: "gauge.with.dots.needle.67percent", color: .teal, attachFrame: false),
+        QuickPrompt(
+          title: "看看关注动态与今日热门",
+          subtitle: "拉取关注 UP 最新投稿动态或全站热门精选",
+          prompt: "帮我看看关注 UP 主最近发布的视频动态（如未登录就看今天全站热门），挑 3 个最值得看的推荐给我。",
           symbol: "flame.fill", color: .red, attachFrame: false),
         QuickPrompt(
           title: "整理我的稍后再看",
-          subtitle: "查看稍后再看列表，帮我分类并找出值得先看的",
+          subtitle: "查看稍后再看列表，分类归档并挑出必看视频",
           prompt: "请查看我的稍后再看列表，按主题归类，并挑出最值得先看的 3 个视频。",
           symbol: "clock.fill", color: .orange, attachFrame: false),
-        QuickPrompt(
-          title: "搜高质量硬核教程/测评",
-          subtitle: "按播放和口碑筛选并展示原生视频卡片",
-          prompt: "帮我在 B 站搜索最近高评价的 SwiftUI / iOS 性能优化实战视频，挑几个干货推荐给我。",
-          symbol: "magnifyingglass", color: .blue, attachFrame: false),
-        QuickPrompt(
-          title: "回顾最近观看历史",
-          subtitle: "查看近期看过的视频并推荐延续内容",
-          prompt: "帮我看看我最近看过的视频历史，总结我最近关注的主题。",
-          symbol: "clock.arrow.circlepath", color: .indigo, attachFrame: false),
       ]
     }
   }
@@ -420,7 +423,7 @@ struct AgentChatView: View {
           }
 
           TextField(
-            videoContext != nil ? "问问关于这个视频的任何问题…" : "搜视频、看评论、整理收藏夹…",
+            videoContext != nil ? "问视频、调倍速画质、改设置或跳时间点…" : "改设置、跳页面、控播放、搜视频…",
             text: $draft,
             axis: .vertical
           )
@@ -504,6 +507,7 @@ private struct AgentMessageBubble: View {
   let onOpenVideo: (AgentVideoCard) -> Void
   let onOpenLink: (SharedLink) -> Void
   let onApplySkipSegments: (UUID) -> Void
+  let onUndoSettings: (UUID, UUID) -> Void
   let onApproveAction: (UUID) -> Void
   let onRejectAction: (UUID) -> Void
   let onUndoAction: (UUID) -> Void
@@ -836,7 +840,61 @@ private struct AgentMessageBubble: View {
       }
       .padding(12)
       .background(Color.purple.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+    case .settingsChanged(let cardID, let receiptID, let items, let undone):
+      settingsChangedCard(cardID: cardID, receiptID: receiptID, items: items, undone: undone)
     }
+  }
+
+  private func settingsChangedCard(
+    cardID: UUID,
+    receiptID: UUID,
+    items: [AgentSettingChangeItem],
+    undone: Bool
+  ) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 8) {
+        Label(
+          undone ? "已撤销 \(items.count) 项设置修改" : "已实时更新 \(items.count) 项应用设置",
+          systemImage: undone ? "arrow.uturn.backward.circle.fill" : "slider.horizontal.3"
+        )
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(undone ? Color.secondary : Color.accentColor)
+        Spacer()
+        if !undone {
+          Button("撤销设置") {
+            TouchFeedback.light()
+            onUndoSettings(cardID, receiptID)
+          }
+          .font(.caption.weight(.semibold))
+          .buttonStyle(.glass)
+        }
+      }
+      ForEach(items) { item in
+        HStack(spacing: 6) {
+          Text(item.title)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(undone ? .secondary : .primary)
+            .lineLimit(1)
+          Spacer(minLength: 4)
+          Text(item.oldValue)
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .strikethrough(!undone)
+          Image(systemName: "arrow.right")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(.tertiary)
+          Text(item.newValue)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(undone ? Color.secondary : Color.accentColor)
+        }
+      }
+    }
+    .padding(12)
+    .background(
+      (undone ? Color(uiColor: .tertiarySystemGroupedBackground) : Color.accentColor.opacity(0.08)),
+      in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+    )
   }
 
   private func pendingActionCard(_ action: AgentPendingAction) -> some View {

@@ -21,22 +21,22 @@ struct SettingSlider: View {
   var color: Color = .gray
   var format: (Double) -> String = { $0.formatted(.percent.precision(.fractionLength(0))) }
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
+    VStack(alignment: .leading, spacing: 6) {
       HStack {
         if let symbol {
           SettingsRowLabel(title: title, symbol: symbol, color: color)
         } else {
-          Text(title)
+          Text(title).font(.subheadline)
         }
         Spacer(minLength: 8)
-        Text(format(value)).monospacedDigit().foregroundStyle(.secondary)
+        Text(format(value)).font(.subheadline).monospacedDigit().foregroundStyle(.secondary)
           .contentTransition(.numericText(value: value))
           .animation(.snappy(duration: 0.2), value: value)
       }
       Slider(value: $value, in: range, step: step)
         .accessibilityLabel(title).accessibilityValue(format(value))
     }
-    .padding(.vertical, 4)
+    .padding(.vertical, 1)
   }
 }
 
@@ -50,9 +50,9 @@ struct SettingStepper: View {
   var body: some View {
     Stepper(value: $value, in: range, step: step) {
       HStack {
-        Text(title)
+        Text(title).font(.subheadline)
         Spacer(minLength: 8)
-        Text(format(value)).monospacedDigit().foregroundStyle(.secondary)
+        Text(format(value)).font(.subheadline).monospacedDigit().foregroundStyle(.secondary)
           .contentTransition(.numericText(value: value))
           .animation(.snappy(duration: 0.2), value: value)
       }
@@ -112,15 +112,15 @@ struct SettingsAccountCard: View {
     .task(id: uid) { if let uid { await store.refresh(uid) } }
   }
   private func card(_ face: URL?, _ name: String?, _ uid: String?) -> some View {
-    HStack(spacing: 14) {
-      ProfileAvatar(url: face, size: 60)
-      VStack(alignment: .leading, spacing: 3) {
+    HStack(spacing: 12) {
+      ProfileAvatar(url: face, size: 48)
+      VStack(alignment: .leading, spacing: 2) {
         Text(name ?? (uid == nil ? "登录哔哩哔哩账号" : "当前账号"))
-          .font(.title3.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
+          .font(.headline).foregroundStyle(.primary).lineLimit(1)
         Text(uid.map { "UID \($0) · 账号、登录与切换" } ?? "扫码登录后同步关注、历史和收藏")
-          .font(.footnote).foregroundStyle(.secondary).lineLimit(2)
+          .font(.caption).foregroundStyle(.secondary).lineLimit(1)
       }
     }
-    .padding(.vertical, 6)
+    .padding(.vertical, 2)
   }
 }

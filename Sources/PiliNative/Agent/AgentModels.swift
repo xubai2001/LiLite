@@ -227,16 +227,26 @@ struct AgentSkipSegmentItem: Identifiable, Codable, Equatable, Sendable {
   }
 }
 
+struct AgentSettingChangeItem: Identifiable, Codable, Equatable, Sendable {
+  var id: String { key }
+  let key: String
+  let title: String
+  let oldValue: String
+  let newValue: String
+}
+
 enum AgentRichCard: Identifiable, Codable, Equatable, Sendable {
   case videos(id: UUID, title: String?, items: [AgentVideoCard])
   case timestamps(id: UUID, items: [AgentTimestampItem])
   case skipSegments(id: UUID, bvid: String, items: [AgentSkipSegmentItem])
+  case settingsChanged(id: UUID, receiptID: UUID, items: [AgentSettingChangeItem], undone: Bool)
 
   var id: UUID {
     switch self {
     case .videos(let id, _, _): return id
     case .timestamps(let id, _): return id
     case .skipSegments(let id, _, _): return id
+    case .settingsChanged(let id, _, _, _): return id
     }
   }
 }

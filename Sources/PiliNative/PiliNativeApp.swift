@@ -108,6 +108,7 @@ import SwiftUI
           if link == .appPage(.root) { returnHome(layout) } else { incoming[active] = IncomingRoute(link: link) }
         }
         .modifier(NativeInterfaceScale())
+        .modifier(AgentBridgeHost(accounts: accounts, active: $active, incoming: $incoming, layout: layout, returnHome: { returnHome(layout) }))
         .tracksWindowCanvas()
         .task {
           NativeMetricSubscriber.start()

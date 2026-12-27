@@ -58,8 +58,12 @@ struct HomeChannelTopAction: Equatable {
 @MainActor @Observable private final class NavigationChrome {
   private(set) var visible: [MainTab: Bool] = [:]
   private(set) var fraction = 1.0
+  /// When true, temporarily sets `.tabBarMinimizeBehavior(.never)` so the iOS 26 Dock expands
+  /// immediately upon any downward swipe without needing to scroll all the way back to the top.
+  private(set) var dockExpanded = false
   @ObservationIgnored private var owners: [MainTab: UUID] = [:]
   @ObservationIgnored var listen = false
+  @ObservationIgnored var collapseBottom = false
   @ObservationIgnored var reduce = false
   @ObservationIgnored var mode = NavigationHideMode.sync
   @ObservationIgnored var active = MainTab.home
@@ -80,14 +84,36 @@ struct HomeChannelTopAction: Equatable {
     guard owners[t] == token else { return }
     visible[t] = false
   }
-  func reset() { if fraction != 1 { fraction = 1 } }
+  func reset() {
+    if fraction != 1 { fraction = 1 }
+    dockTravel = 0
+    if dockExpanded { dockExpanded = false }
+  }
   @ObservationIgnored private var travel: CGFloat = 0
+  @ObservationIgnored private var dockTravel: CGFloat = 0
   /// The header follows the finger at a calm rate after a small dead zone (so small
   /// corrections never twitch it). Only the release needs a settling animation.
   func drag(_ t: MainTab, delta: CGFloat, top: Bool, scroll: UIScrollView) {
     guard t == active, visible[t] == true else { return }
     if touched[t]?.value !== scroll { touched[t] = WeakView(scroll) }
-    guard listen, delta.isFinite else { return }
+    guard delta.isFinite else { return }
+    if collapseBottom {
+      if top {
+        dockTravel = 0
+        if dockExpanded { dockExpanded = false }
+      } else {
+        if delta != 0, (delta > 0) != (dockTravel > 0) { dockTravel = 0 }
+        dockTravel += delta
+        if dockTravel < -10 {
+          if !dockExpanded {
+            withAnimation(reduce ? nil : .smooth(duration: 0.28)) { dockExpanded = true }
+          }
+        } else if dockTravel > 10 {
+          if dockExpanded { dockExpanded = false }
+        }
+      }
+    }
+    guard listen else { return }
     if top {
       travel = 0
       settle(1)
@@ -105,7 +131,16 @@ struct HomeChannelTopAction: Equatable {
     fraction = v
   }
   func release(_ t: MainTab, velocity: CGFloat) {
-    guard t == active, visible[t] == true, listen else { return }
+    guard t == active, visible[t] == true else { return }
+    if collapseBottom {
+      dockTravel = 0
+      if velocity < -180, !dockExpanded {
+        withAnimation(reduce ? nil : .smooth(duration: 0.28)) { dockExpanded = true }
+      } else if velocity > 240, dockExpanded {
+        dockExpanded = false
+      }
+    }
+    guard listen else { return }
     travel = 0
     guard fraction > 0, fraction < 1 else { return }
     let target: Double = velocity > 260 ? 0 : velocity < -260 ? 1 : (fraction < 0.5 ? 0 : 1)
@@ -236,7 +271,7 @@ struct MainNavShell: View {
   var body: some View {
     let collapseSearch = layout.collapseTop && !voiceOver
     tabs(collapseSearch: collapseSearch)
-    .piliTabBarMinimize(onScrollDown: layout.collapseBottom && !voiceOver)
+    .piliTabBarMinimize(onScrollDown: layout.collapseBottom && !voiceOver && !chrome.dockExpanded)
     .environment(\.navChrome, chrome)
     .environment(\.usesSystemSearchTab, layout.tabs.contains(.search))
     .environment(\.openPersonalPage, {
@@ -248,8 +283,9 @@ struct MainNavShell: View {
       chrome.active = value
       chrome.reset()
     }
-    .onChange(of: "\(layout.collapseTop):\(voiceOver):\(reduce)", initial: true) { _, _ in
+    .onChange(of: "\(layout.collapseTop):\(layout.collapseBottom):\(voiceOver):\(reduce)", initial: true) { _, _ in
       chrome.listen = !voiceOver && layout.collapseTop
+      chrome.collapseBottom = !voiceOver && layout.collapseBottom
       chrome.mode = .sync
       chrome.reduce = reduce
       chrome.reset()

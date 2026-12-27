@@ -13,6 +13,7 @@ struct AgentToolExecutionResult: Sendable {
   // MARK: - Tool Display Metadata
 
   static func displayName(for toolName: String) -> String {
+    if let appName = appDisplayName(for: toolName) { return appName }
     switch toolName {
     case "get_current_video_context": return "读取当前视频状态"
     case "get_video_detail": return "读取视频详情与总结"
@@ -38,7 +39,12 @@ struct AgentToolExecutionResult: Sendable {
   static func summarizeArguments(_ raw: String) -> String {
     let args = AgentJSONValue.parseObject(from: raw)
     guard !args.isEmpty else { return "" }
-    let priorityKeys = ["keyword", "query", "bvid", "mode", "action", "seconds", "mid", "folder_id"]
+    if let changes = args["changes"]?.arrayValue, !changes.isEmpty {
+      let keys = changes.prefix(3).compactMap { $0["key"]?.stringValue }
+      let suffix = changes.count > 3 ? " 等 \(changes.count) 项" : ""
+      return keys.joined(separator: ", ") + suffix
+    }
+    let priorityKeys = ["target", "action", "category", "keyword", "query", "value", "bvid", "mode", "seconds", "minutes", "mid", "folder_id", "scope", "title"]
     var parts: [String] = []
     for key in priorityKeys {
       if let val = args[key]?.stringValue, !val.isEmpty {
@@ -56,7 +62,7 @@ struct AgentToolExecutionResult: Sendable {
   // MARK: - Schemas
 
   static func schemas(hasVideoContext: Bool) -> [AgentToolSchema] {
-    var list: [AgentToolSchema] = []
+    var list: [AgentToolSchema] = appControlSchemas(hasVideoContext: hasVideoContext)
 
     if hasVideoContext {
       list.append(schema(
@@ -230,7 +236,7 @@ struct AgentToolExecutionResult: Sendable {
     return list
   }
 
-  private static func schema(
+  static func schema(
     name: String,
     description: String,
     properties: [String: AgentJSONValue],
@@ -246,7 +252,7 @@ struct AgentToolExecutionResult: Sendable {
       ])
   }
 
-  private static func prop(_ type: String, _ description: String) -> AgentJSONValue {
+  static func prop(_ type: String, _ description: String) -> AgentJSONValue {
     .object(["type": .string(type), "description": .string(description)])
   }
 
@@ -259,17 +265,26 @@ struct AgentToolExecutionResult: Sendable {
     permissionMode: AgentPermissionMode
   ) async throws -> AgentToolExecutionResult {
     let args = AgentJSONValue.parseObject(from: call.arguments)
+    let ctx = videoContext ?? AgentAppBridge.shared.activeVideoContext
+    if let appResult = try await executeAppTool(call: call, args: args, videoContext: ctx, accountID: accountID) {
+      return appResult
+    }
+    if extendedMutationToolNames.contains(call.name) {
+      return try await runGuardedMutation(
+        call: call, args: args, videoContext: ctx,
+        accountID: accountID, permissionMode: permissionMode)
+    }
     switch call.name {
     case "get_current_video_context":
-      return try runCurrentVideoContext(videoContext)
+      return try runCurrentVideoContext(ctx)
     case "get_video_detail":
-      return try await runVideoDetail(args: args, videoContext: videoContext, accountID: accountID)
+      return try await runVideoDetail(args: args, videoContext: ctx, accountID: accountID)
     case "get_video_subtitles":
-      return try await runVideoSubtitles(args: args, videoContext: videoContext, accountID: accountID)
+      return try await runVideoSubtitles(args: args, videoContext: ctx, accountID: accountID)
     case "get_video_comments":
-      return try await runVideoComments(args: args, videoContext: videoContext, accountID: accountID)
+      return try await runVideoComments(args: args, videoContext: ctx, accountID: accountID)
     case "get_video_danmaku":
-      return try runVideoDanmaku(args: args, videoContext: videoContext)
+      return try runVideoDanmaku(args: args, videoContext: ctx)
     case "search_videos":
       return try await runSearchVideos(args: args, accountID: accountID)
     case "get_up_videos":
@@ -283,14 +298,14 @@ struct AgentToolExecutionResult: Sendable {
     case "get_favorite_folders":
       return try await runFavoriteFolders(args: args, accountID: accountID)
     case "seek_player":
-      return try runSeekPlayer(args: args, videoContext: videoContext)
+      return try runSeekPlayer(args: args, videoContext: ctx)
     case "mark_skip_segments":
-      return try runMarkSkipSegments(args: args, videoContext: videoContext)
+      return try runMarkSkipSegments(args: args, videoContext: ctx)
     case "enqueue_listen":
       return try await runEnqueueListen(args: args)
     case "manage_watch_later", "like_video", "manage_favorite":
       return try await runGuardedMutation(
-        call: call, args: args, videoContext: videoContext,
+        call: call, args: args, videoContext: ctx,
         accountID: accountID, permissionMode: permissionMode)
     default:
       return AgentToolExecutionResult(output: "未知工具：\(call.name)", preview: "未知工具")
@@ -815,7 +830,7 @@ struct AgentToolExecutionResult: Sendable {
       pendingAction: pending)
   }
 
-  private struct MutationPlan {
+  struct MutationPlan {
     let title: String
     let summary: String
     let previewItems: [String]
@@ -829,6 +844,9 @@ struct AgentToolExecutionResult: Sendable {
     args: [String: AgentJSONValue],
     videoContext: AgentVideoContext?
   ) throws -> MutationPlan {
+    if let extended = try buildExtendedMutationPlan(call: call, args: args, videoContext: videoContext) {
+      return extended
+    }
     let encoder = JSONEncoder()
     switch call.name {
     case "manage_watch_later":
@@ -910,6 +928,11 @@ struct AgentToolExecutionResult: Sendable {
       throw ServiceError("请先登录 B 站账号")
     }
     let args = AgentJSONValue.parseObject(from: argumentsJSON)
+    if let extendedResult = try await performExtendedMutation(
+      toolName: toolName, args: args, accountID: uid, undo: undo)
+    {
+      return extendedResult
+    }
     switch toolName {
     case "manage_watch_later":
       let rawAction = (args["action"]?.stringValue ?? "add").lowercased()

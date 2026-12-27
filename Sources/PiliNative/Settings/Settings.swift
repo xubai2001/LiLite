@@ -237,210 +237,81 @@ struct SettingsView: View {
   @Environment(\.dynamicTypeSize) private var settingsTextSize
   @Environment(\.accessibilityVoiceOverEnabled) private var settingsVoiceOver
   init(allowSplit: Bool = true) { self.allowSplit = allowSplit }
-  @AppStorage("discovery.pgcTimeline") private var timeline = true
-  @AppStorage("creator.shop") private var shop = false
-  @AppStorage("appearance") var appearance = "system"
-  @AppStorage("accent") var accent = "rose"
-  @AppStorage("play.remember") var remember = true
-  @AppStorage("play.rate") var rate = 1.0
-  @AppStorage(SpeedPresets.key) private var speedData = Data()
-  @AppStorage("video.danmaku.enabled") var dm = true
-  @AppStorage("dm.tap") private var tapDM = true
-  @AppStorage("dm.opacity") var opacity = 1.0
-  @AppStorage("dm.area") var area = 0.5
-  @AppStorage("dm.blocked") var blocked = ""
-  @AppStorage("inbox.hideLikes") private var hideLikes = false
-  @AppStorage("vip.autoExperience") private var vipExperience = true
-  @AppStorage("search.save") var search = true
-  @AppStorage("search.hot") private var hot = true
-  @AppStorage("search.defaultWord") private var defaultWord = false
-  @AppStorage("search.picks") private var picks = true
-  @AppStorage("search.suggest") private var suggestions = true
-  @State private var exporting = false
-  @State private var importing = false
-  @State private var backup: PreferencesFile?
-  @State private var restore: SettingsRestore?
-  @State private var msg: String?
   @State private var filter = ""
   private var browsing: Bool { filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
   var body: some View {
     GeometryReader { proxy in
-      if allowSplit && NavigationRules.splitSettings(width:proxy.size.width,height:proxy.size.height,accessibility:settingsVoiceOver || settingsTextSize.isAccessibilitySize) {
-        SettingsWidePane(choice:$selectedPane,general:settingsForm)
+      if allowSplit && NavigationRules.splitSettings(width: proxy.size.width, height: proxy.size.height, accessibility: settingsVoiceOver || settingsTextSize.isAccessibilitySize) {
+        SettingsWidePane(choice: $selectedPane, general: settingsForm)
       } else { settingsForm }
     }
   }
+
   private var settingsForm: some View {
     Form {
       if !browsing { NativeSettingsResults(query: filter) }
       if browsing {
-        Section { SettingsAccountCard().settingAnchor("SettingsView/切换与退出账号") }
-        Section("外观与布局") {
-          Picker(selection: $appearance) {
-            Text("跟随系统").tag("system")
-            Text("浅色").tag("light")
-            Text("深色").tag("dark")
-          } label: { Label("外观模式", systemImage: "circle.lefthalf.filled").labelStyle(SettingsIconLabelStyle(color: .indigo)) }
-            .settingAnchor("SettingsView/外观模式")
-          NavigationLink { DeferredPage { ThemePicker() } } label: { Label("主题颜色", systemImage: "paintpalette.fill").labelStyle(SettingsIconLabelStyle(color: .pink)) }.settingAnchor("SettingsView/主题颜色")
-          NavigationLink { DeferredPage { NavigationLayoutPanel() } } label: { Label("导航布局", systemImage: "rectangle.bottomthird.inset.filled").labelStyle(SettingsIconLabelStyle(color: .blue)) }.settingAnchor("SettingsView/导航布局")
-          NavigationLink { DeferredPage { InteractionScaleOptions() } } label: { Label("界面与手势", systemImage: "hand.draw.fill").labelStyle(SettingsIconLabelStyle(color: .blue)) }.settingAnchor("SettingsView/界面与手势")
-          NavigationLink { DeferredPage { TypographyPanel() } } label: { Label("字体与字号", systemImage: "textformat.size").labelStyle(SettingsIconLabelStyle(color: .indigo)) }.settingAnchor("SettingsView/字体与字号")
-          NavigationLink { DeferredPage { DisplayPanel() } } label: { Label("刷新率", systemImage: "gauge.with.dots.needle.67percent").labelStyle(SettingsIconLabelStyle(color: .orange)) }.settingAnchor("SettingsView/刷新率")
-        }
-        Section("深色与阅读") { NightSettings() }
-        Section("播放") {
-          NavigationLink { DeferredPage { PlaybackEngineSettings() } } label: { Label("播放器内核", systemImage: "play.circle.fill").labelStyle(SettingsIconLabelStyle(color: .blue)) }.settingAnchor("SettingsView/播放器内核")
-          NavigationLink { DeferredPage { PlaybackOptionsView() } } label: { Label("画面与音轨", systemImage: "play.rectangle.fill").labelStyle(SettingsIconLabelStyle(color: .blue)) }.settingAnchor("SettingsView/画面与音轨")
-          NavigationLink { DeferredPage { PlayerPreferencePanel() } } label: { Label("详情与播放控制", systemImage: "slider.horizontal.3").labelStyle(SettingsIconLabelStyle(color: .gray)) }.settingAnchor("SettingsView/详情与播放控制")
-          Picker(selection: $rate) {
-            ForEach(SpeedPresets.decode(speedData), id: \.self) { Text("\($0.formatted())×").tag($0) }
-          } label: { Label("默认倍速", systemImage: "gauge.with.dots.needle.50percent").labelStyle(SettingsIconLabelStyle(color: .orange)) }
-            .settingAnchor("SettingsView/默认倍速")
-          NavigationLink { DeferredPage { SpeedSettings() } } label: { Label("自定义播放倍速", systemImage: "dial.medium.fill").labelStyle(SettingsIconLabelStyle(color: .orange)) }.settingAnchor("SettingsView/自定义播放倍速")
-          Toggle(isOn: $remember) { Label("记住播放进度", systemImage: "bookmark.fill").labelStyle(SettingsIconLabelStyle(color: .blue)) }.settingAnchor("SettingsView/记住播放进度")
-          NavigationLink { DeferredPage { SponsorSettings() } } label: { Label("空降助手", systemImage: "forward.end.fill").labelStyle(SettingsIconLabelStyle(color: .purple)) }.settingAnchor("SettingsView/空降助手")
-          NavigationLink { DeferredPage { AgentSettingsView() } } label: { Label("AI Agent 助手", systemImage: "sparkles").labelStyle(SettingsIconLabelStyle(color: .indigo)) }
-        }
-        Section("弹幕") {
-          Toggle(isOn: $dm) { Label("显示弹幕", systemImage: "text.bubble.fill").labelStyle(SettingsIconLabelStyle(color: .teal)) }.settingAnchor("SettingsView/显示弹幕")
-          SettingToggle(title: "点按弹幕时悬停", symbol: "hand.tap.fill", color: .teal, isOn: $tapDM)
-            .settingAnchor("SettingsView/点按弹幕时悬停")
-          SettingSlider(title: "弹幕不透明度", value: $opacity, range: 0...1, symbol: "circle.lefthalf.striped.horizontal", color: .teal)
-            .settingAnchor("SettingsView/弹幕不透明度")
-          SettingSlider(title: "滚动弹幕区域", value: $area, range: 0.1...1, step: 0.1, symbol: "rectangle.tophalf.filled", color: .teal)
-            .settingAnchor("SettingsView/滚动弹幕区域")
-          NavigationLink { DeferredPage { DanmakuStylePanel() } } label: { Label("弹幕样式与过滤", systemImage: "textformat").labelStyle(SettingsIconLabelStyle(color: .teal)) }.settingAnchor("SettingsView/弹幕样式与过滤")
-          NavigationLink {
-            SettingTextPage(title: "弹幕关键词屏蔽", footer: "每行一个关键词，弹幕包含任一关键词时不显示。", text: $blocked)
-          } label: {
-            HStack {
-              Label("弹幕关键词屏蔽", systemImage: "line.3.horizontal.decrease").labelStyle(SettingsIconLabelStyle(color: .gray))
-              Spacer()
-              let n = blocked.split(whereSeparator: \.isNewline).filter { !$0.isEmpty }.count
-              if n > 0 { Text("\(n) 个").foregroundStyle(.secondary) }
-            }
-          }.settingAnchor("SettingsView/弹幕关键词屏蔽")
-        }
-        Section("内容与提醒") {
-          NavigationLink { DeferredPage { RecommendationSettings() } } label: { Label("推荐过滤", systemImage: "line.3.horizontal.decrease.circle.fill").labelStyle(SettingsIconLabelStyle(color: .orange)) }.settingAnchor("SettingsView/推荐过滤")
-          NavigationLink { DeferredPage { ReplyFilterPanel() } } label: { Label("评论设置", systemImage: "bubble.left.fill").labelStyle(SettingsIconLabelStyle(color: .teal)) }.settingAnchor("SettingsView/评论设置")
-          NavigationLink { DeferredPage { CommunityFilterPanel() } } label: { Label("动态筛选", systemImage: "person.2.fill").labelStyle(SettingsIconLabelStyle(color: .blue)) }.settingAnchor("SettingsView/动态筛选")
-          NavigationLink { DeferredPage { GallerySettings() } } label: { Label("图片与实况照片", systemImage: "photo.fill").labelStyle(SettingsIconLabelStyle(color: .pink)) }.settingAnchor("SettingsView/图片与实况照片")
-          NavigationLink { DeferredPage { SuperChatSettings() } } label: { Label("直播醒目留言", systemImage: "text.bubble.fill").labelStyle(SettingsIconLabelStyle(color: .purple)) }.settingAnchor("SettingsView/直播醒目留言")
-          NavigationLink { DeferredPage { BadgePreferences() } } label: { Label("未读提醒", systemImage: "bell.badge.fill").labelStyle(SettingsIconLabelStyle(color: .red)) }.settingAnchor("SettingsView/未读提醒")
-          SettingToggle(title: "隐藏收到的赞", symbol: "hand.thumbsup.fill", color: .pink, isOn: $hideLikes)
-            .settingAnchor("SettingsView/隐藏收到的赞")
-        }
-        Section("番剧与空间") {
-          SettingToggle(title: "番剧首页显示更新日历", symbol: "calendar", color: .red, isOn: $timeline)
-            .settingAnchor("SettingsView/番剧首页显示更新日历")
-          CreatorSectionPreference()
-          SettingToggle(title: "空间显示 UP 主的小店", symbol: "bag.fill", color: .orange, isOn: $shop)
-            .settingAnchor("SettingsView/空间显示 UP 主的小店")
-        }
         Section {
-          SettingToggle(title: "显示搜索默认词", symbol: "text.magnifyingglass", color: .blue, isOn: $defaultWord)
-            .settingAnchor("SettingsView/显示搜索默认词")
-          SettingToggle(title: "显示热搜", symbol: "flame.fill", color: .red, isOn: $hot)
-            .settingAnchor("SettingsView/显示热搜")
-          SettingToggle(title: "显示猜你想搜", symbol: "sparkles", color: .purple, isOn: $picks)
-            .settingAnchor("SettingsView/显示猜你想搜")
-          SettingToggle(title: "输入时显示搜索建议", symbol: "text.cursor", color: .gray, isOn: $suggestions)
-            .settingAnchor("SettingsView/输入时显示搜索建议")
-          SettingToggle(title: "保存搜索记录", symbol: "clock.arrow.circlepath", color: .gray, isOn: $search)
-            .settingAnchor("SettingsView/保存搜索记录")
-          Button(role: .destructive) {
-            UserDefaults.standard.removeObject(forKey: "search.history")
-            msg = "已清空搜索记录"
-          } label: {
-            Label("清空搜索记录", systemImage: "trash.fill").labelStyle(SettingsIconLabelStyle(color: .red))
-          }.settingAnchor("SettingsView/清空搜索记录")
-        } header: {
-          Text("搜索")
+          SettingsAccountCard()
+            .settingAnchor("SettingsView/切换与退出账号")
+            .piliCompactRowInsets()
         }
+
+        Section("常用设置") {
+          NavigationLink { DeferredPage { AgentSettingsView() } } label: {
+            SettingsRowLabel(title: "AI Agent 助手", symbol: "sparkles", color: .indigo)
+          }.piliCompactRowInsets()
+
+          NavigationLink { DeferredPage { AppearanceSettingsPage() } } label: {
+            SettingsRowLabel(title: "外观与界面", symbol: "paintpalette.fill", color: .pink)
+          }.piliCompactRowInsets()
+
+          NavigationLink { DeferredPage { PlaybackSettingsPage() } } label: {
+            SettingsRowLabel(title: "播放与音画", symbol: "play.rectangle.fill", color: .blue)
+          }.piliCompactRowInsets()
+
+          NavigationLink { DeferredPage { DanmakuSettingsPage() } } label: {
+            SettingsRowLabel(title: "弹幕设置", symbol: "text.bubble.fill", color: .teal)
+          }.piliCompactRowInsets()
+        }
+
+        Section("内容与偏好") {
+          NavigationLink { DeferredPage { ContentSettingsPage() } } label: {
+            SettingsRowLabel(title: "内容与浏览", symbol: "line.3.horizontal.decrease.circle.fill", color: .orange)
+          }.piliCompactRowInsets()
+
+          NavigationLink { DeferredPage { SearchAndNoticeSettingsPage() } } label: {
+            SettingsRowLabel(title: "搜索与提醒", symbol: "bell.badge.fill", color: .red)
+          }.piliCompactRowInsets()
+        }
+
         Section {
-          Toggle(isOn: $vipExperience) {
-            Label("自动领取大会员经验", systemImage: "crown.fill")
-              .labelStyle(SettingsIconLabelStyle(color: .orange))
-          }.settingAnchor("SettingsView/自动领取大会员经验")
-          NavigationLink { DeferredPage { DeviceIdentityPanel() } } label: { Label("客户端设备标识", systemImage: "iphone.gen3").labelStyle(SettingsIconLabelStyle(color: .gray)) }.settingAnchor("SettingsView/客户端设备标识")
+          NavigationLink { DeferredPage { AccountPrivacySettingsPage() } } label: {
+            SettingsRowLabel(title: "账号与隐私", symbol: "person.badge.shield.checkmark.fill", color: .blue)
+          }.piliCompactRowInsets()
+
+          NavigationLink { DeferredPage { StorageBackupSettingsPage() } } label: {
+            SettingsRowLabel(title: "存储与备份", symbol: "externaldrive.fill", color: .cyan)
+          }.piliCompactRowInsets()
+
+          NavigationLink { DeferredPage { NetworkSupportSettingsPage() } } label: {
+            SettingsRowLabel(title: "网络与支持", symbol: "network", color: .green)
+          }.piliCompactRowInsets()
+
+          NavigationLink { DeferredPage { AboutSettingsPage() } } label: {
+            SettingsRowLabel(title: "关于", symbol: "info.circle.fill", color: .gray)
+          }.piliCompactRowInsets()
         } header: {
-          Text("账号与隐私")
+          Text("账号与系统")
         } footer: {
-          Text("每天打开应用时为大会员账号领取一次每日经验，成功后会提示。账号切换与退出在顶部的账号卡片里。")
-        }
-        Section("存储与备份") {
-          NavigationLink { DeferredPage { ArtworkCacheSettings() } } label: { Label("图片缓存", systemImage: "photo.stack.fill").labelStyle(SettingsIconLabelStyle(color: .pink)) }.settingAnchor("SettingsView/图片缓存")
-          NavigationLink { DeferredPage { WebBackup() } } label: { Label("WebDAV 备份", systemImage: "icloud.fill").labelStyle(SettingsIconLabelStyle(color: .blue)) }.settingAnchor("SettingsView/WebDAV 备份")
-          NavigationLink { DeferredPage { DataPackPanel() } } label: { Label("本地数据包", systemImage: "externaldrive.fill").labelStyle(SettingsIconLabelStyle(color: .gray)) }.settingAnchor("SettingsView/本地数据包")
-          Button {
-            Task {
-              do {
-                backup = try await Task.detached(priority: .userInitiated) {
-                  try PreferencesFile(prefs: .current())
-                }.value
-                exporting = true
-              } catch { msg = error.localizedDescription }
-            }
-          } label: { Label("导出设置", systemImage: "square.and.arrow.up").labelStyle(SettingsIconLabelStyle(color: .blue)) }
-            .settingAnchor("SettingsView/导出设置")
-          Button { importing = true } label: { Label("从文件恢复", systemImage: "square.and.arrow.down").labelStyle(SettingsIconLabelStyle(color: .blue)) }
-            .settingAnchor("SettingsView/从文件恢复")
-        }
-        Section("连接与支持") {
-          NavigationLink { DeferredPage { ConnectionSettings() } } label: { Label("网络连接", systemImage: "network").labelStyle(SettingsIconLabelStyle(color: .blue)) }.settingAnchor("SettingsView/网络连接")
-          NavigationLink { DeferredPage { DiagnosticView() } } label: { Label("诊断日志", systemImage: "waveform.path.ecg").labelStyle(SettingsIconLabelStyle(color: .gray)) }.settingAnchor("SettingsView/诊断日志")
-          NavigationLink { DeferredPage { VersionPanel() } } label: { Label("版本与更新", systemImage: "arrow.down.app.fill").labelStyle(SettingsIconLabelStyle(color: .blue)) }.settingAnchor("SettingsView/版本与更新")
-        }
-        Section {
-          NavigationLink { DeferredPage { AboutPanel() } } label: { Label("关于与数据管理", systemImage: "info.circle.fill").labelStyle(SettingsIconLabelStyle(color: .gray)) }.settingAnchor("SettingsView/关于与数据管理")
-          NavigationLink { DeferredPage { OpenSourceNotices() } } label: { Label("开源许可", systemImage: "doc.text.fill").labelStyle(SettingsIconLabelStyle(color: .gray)) }.settingAnchor("SettingsView/开源许可")
-          Link(destination: UpstreamRelease.lilite) {
-            Label("项目源码", systemImage: "chevron.left.forwardslash.chevron.right").labelStyle(SettingsIconLabelStyle(color: .gray))
-          }
-        } header: { Text("关于") } footer: {
-          Text("轻哩 LiLite").frame(maxWidth: .infinity).padding(.vertical, 8)
+          Text("轻哩 LiLite").frame(maxWidth: .infinity).padding(.vertical, 6)
         }
       }
-    }.formStyle(.grouped).navigationTitle("设置").searchable(text: $filter, prompt: "搜索设置")
-      .fileExporter(
-        isPresented: $exporting, document: backup, contentType: .json,
-        defaultFilename: "PiliNative-settings"
-      ) { r in if case .failure(let e) = r { msg = e.localizedDescription } }
-      .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
-        Task {
-          do {
-            let u = try result.get()
-            restore = try await Task.detached(priority: .userInitiated) {
-              let granted = u.startAccessingSecurityScopedResource()
-              defer { if granted { u.stopAccessingSecurityScopedResource() } }
-              let size = try u.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-              guard size <= BackupFormat.limit else { throw ServiceError("文件过大") }
-              return try SettingsRestore(Data(contentsOf: u, options: .mappedIfSafe))
-            }.value
-          } catch { msg = error.localizedDescription }
-        }
-      }
-      .confirmationDialog(
-        "覆盖当前设置？", isPresented: Binding(get: { restore != nil }, set: { if !$0 { restore = nil } }),
-        presenting: restore
-      ) { p in
-        Button("恢复") {
-          Task {
-            do {
-              try await Task.detached(priority: .userInitiated) { try p.apply() }.value
-              msg = "已恢复设置"
-            } catch { msg = error.localizedDescription }
-          }
-        }
-      } message: { p in
-        Text(p.summary)
-      }
-      .alert("设置", isPresented: Binding(get: { msg != nil }, set: { if !$0 { msg = nil } })) {
-        Button("好") {}
-      } message: {
-        Text(msg ?? "")
-      }
+    }
+    .formStyle(.grouped)
+    .piliCompactSettingsList()
+    .navigationTitle("设置")
+    .searchable(text: $filter, prompt: "搜索设置")
   }
 }

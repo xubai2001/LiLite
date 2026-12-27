@@ -844,25 +844,52 @@ struct DetailView: View {
           }
         }
       }
-      .piliSheet(isPresented: $agentSheet, onDismiss: { agentInitialPrompt = nil }) {
+      .piliSheet(isPresented: $agentSheet, onDismiss: {
+        agentInitialPrompt = nil
+        AgentAppBridge.shared.onDismissAgentSheet = nil
+      }) {
         AgentChatView(
-          videoContext: AgentVideoContext(
-            video: video,
-            cid: cid,
-            model: model,
-            accountID: accounts.state.active,
-            seek: { model.seek($0) }),
+          videoContext: makeAgentVideoContext(video),
           isSheet: true,
           initialPrompt: agentInitialPrompt)
+        .onAppear {
+          AgentAppBridge.shared.onDismissAgentSheet = { agentSheet = false }
+        }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
       }
       .modifier(VideoPageAppearance()).modifier(PlaybackEdgeInsets())
-      .onAppear { if brightness == nil { brightness = WindowMetrics.brightness } }
+      .onAppear {
+        if brightness == nil { brightness = WindowMetrics.brightness }
+        AgentAppBridge.shared.activeVideoContext = makeAgentVideoContext(video)
+      }
+      .onChange(of: cid) { _, _ in
+        AgentAppBridge.shared.activeVideoContext = makeAgentVideoContext(video)
+      }
+      .onChange(of: detail?.bvid) { _, _ in
+        AgentAppBridge.shared.activeVideoContext = makeAgentVideoContext(video)
+      }
       .videoPageNavigation(stopOnDisappear: !theater && !sponsorPanel && !playbackOptions && !danmakuList && !listen && !agentSheet) {
+        if AgentAppBridge.shared.activeVideoContext?.model === model {
+          AgentAppBridge.shared.activeVideoContext = nil
+        }
         model.leavePlaybackPage()
         if let brightness { WindowMetrics.brightness = brightness }
         brightness = nil
       }
+  }
+
+  private func makeAgentVideoContext(_ video: Video) -> AgentVideoContext {
+    AgentVideoContext(
+      video: video,
+      cid: cid,
+      model: model,
+      accountID: accounts.state.active,
+      seek: { model.seek($0) },
+      setFullscreen: { on in theater = on },
+      isFullscreen: { theater },
+      reload: { retryPlayback += 1 },
+      selectPart: { nextCID in cid = nextCID }
+    )
   }
 }

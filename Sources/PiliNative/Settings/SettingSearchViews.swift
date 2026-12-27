@@ -33,6 +33,7 @@ struct NativeSettingsResults: View {
           NavigationLink {
             ScrollViewReader { scroll in
               Self.destination(item)
+                .piliCompactSettingsList()
                 .environment(\.focusedSetting, target.anchor)
                 .task(id: item.id) {
                   await Task.yield()
@@ -42,18 +43,20 @@ struct NativeSettingsResults: View {
                 }
             }
           } label: {
-            VStack(alignment: .leading, spacing: 3) {
-              Text(item.title)
+            VStack(alignment: .leading, spacing: 2) {
+              Text(item.title).font(.subheadline)
               Text(target.hint.map { item.section + " · " + $0 } ?? item.section).font(.caption).foregroundStyle(.secondary)
             }
           }
+          .piliCompactRowInsets()
         }
       }
     }
   }
   @MainActor static func destination(_ item: SettingSearchRow) -> AnyView {
     switch item.screen {
-    case "SettingsView": return AnyView(SettingsView(allowSplit:false))
+    case "SettingsView":
+      return settingsCategoryDestination(for: item.title)
     case "PlaybackOptionsView": return AnyView(PlaybackOptionsView())
     case "DecoderSettings": return AnyView(DecoderSettings())
     case "GallerySettings": return AnyView(GallerySettings())
@@ -85,6 +88,34 @@ struct NativeSettingsResults: View {
     case "CommunityFilterPanel": return AnyView(CommunityFilterPanel())
     case "BadgePreferences": return AnyView(BadgePreferences())
     default: return AnyView(ContentUnavailableView("未找到设置", systemImage: "slider.horizontal.3"))
+    }
+  }
+
+  @MainActor private static func settingsCategoryDestination(for title: String) -> AnyView {
+    switch title {
+    case "外观模式", "主题颜色", "导航布局", "界面与手势", "字体与字号", "刷新率",
+         "深色模式使用纯黑背景", "深色模式调暗网络图片", "图片叠加色", "提示不透明度":
+      return AnyView(AppearanceSettingsPage())
+    case "播放器内核", "画面与音轨", "详情与播放控制", "默认倍速", "自定义播放倍速", "记住播放进度", "空降助手":
+      return AnyView(PlaybackSettingsPage())
+    case "显示弹幕", "点按弹幕时悬停", "弹幕不透明度", "滚动弹幕区域", "弹幕样式与过滤", "弹幕关键词屏蔽":
+      return AnyView(DanmakuSettingsPage())
+    case "推荐过滤", "评论设置", "动态筛选", "图片与实况照片", "直播醒目留言",
+         "番剧首页显示更新日历", "空间显示 UP 主的小店":
+      return AnyView(ContentSettingsPage())
+    case "未读提醒", "隐藏收到的赞", "显示搜索默认词", "显示热搜", "显示猜你想搜",
+         "输入时显示搜索建议", "保存搜索记录", "清空搜索记录":
+      return AnyView(SearchAndNoticeSettingsPage())
+    case "自动领取大会员经验", "客户端设备标识":
+      return AnyView(AccountPrivacySettingsPage())
+    case "图片缓存", "WebDAV 备份", "本地数据包", "导出设置", "从文件恢复":
+      return AnyView(StorageBackupSettingsPage())
+    case "网络连接", "诊断日志", "版本与更新":
+      return AnyView(NetworkSupportSettingsPage())
+    case "关于与数据管理", "开源许可":
+      return AnyView(AboutSettingsPage())
+    default:
+      return AnyView(SettingsView(allowSplit: false))
     }
   }
 }

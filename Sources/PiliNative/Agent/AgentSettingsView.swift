@@ -197,6 +197,7 @@ struct AgentSettingsView: View {
         Section { Text(notice).font(.footnote).foregroundStyle(.secondary) }
       }
     }
+    .piliCompactSettingsList()
     .navigationTitle("AI Agent 设置")
     .navigationBarTitleDisplayMode(.inline)
     .onAppear { loadIfNeeded() }

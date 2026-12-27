@@ -9,7 +9,6 @@ struct ProfileView: View {
   @ObservedObject private var store = ProfileStore.shared
   private var profile: AccountProfile? { accounts.state.active.flatMap { store.profiles[$0] } }
   private var status: String? { accounts.state.active.flatMap { store.issues[$0] } }
-  @State private var removal: Identity?
   @State private var destination: ProfileDestination?
   /// The page on screen: `destination` handed on inside an animation, so it slides in (set from
   /// a plain state change, SwiftUI pushed it with no transition at all).
@@ -26,21 +25,11 @@ struct ProfileView: View {
         if fields.contains(.history) { shelf(.history) }
         ForEach(fields.filter { $0 != .history }) { shelf($0) }
         libraryLinks
-        if let uid = accounts.state.owner(.history) {
-          Section("观看记录") {
-            NavigationLink { DeferredPage { HistorySettings(uid: uid).id(uid) } } label: {
-              SettingsRowLabel(title: "观看历史设置", symbol: "clock.arrow.circlepath", color: .blue)
-            }
-          }
-        }
-        accountList
-        Section {
-          NavigationLink { DeferredPage { SettingsView() } } label: {
-            SettingsRowLabel(title: "设置", symbol: "gearshape.fill")
-          }
-        }
+        managementLinks
         if let issue = accounts.issue { Text(issue).foregroundStyle(.secondary) }
-      }.listStyle(.insetGrouped).listSectionSpacing(20)
+      }
+      .listStyle(.insetGrouped)
+      .piliCompactSettingsList()
       .animation(.easeOut(duration: 0.25), value: profile?.mid).piliRefreshable { await refresh() }.piliTabRoot(.mine)
       .navigationTitle("我的").navigationBarTitleDisplayMode(.inline).toolbar {
         ToolbarItem(placement: .topBarTrailing) { ProfileQuickActions() }
@@ -64,13 +53,6 @@ struct ProfileView: View {
         case .accountUses: AccountRolesPanel()
         case .login: QRLoginView()
         }
-      }
-      .confirmationDialog(
-        "从此设备移除账号？",
-        isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }),
-        presenting: removal
-      ) { a in
-        Button("移除", role: .destructive) { Task { await accounts.forget(a.id) } }
       }
       .task(id: accounts.state.active) {
         guard let uid = accounts.state.active else { return }
@@ -119,23 +101,25 @@ struct ProfileView: View {
       }.accessibilityLabel("离线缓存")
     }.buttonStyle(.plain)
   }
-  /// Only what no other control on this page or the tab bar reaches: the 收藏 shortcut already
-  /// holds 追番、追剧、专栏、笔记、话题 and 课堂, the header counts open 关注 and 粉丝 (whose page
-  /// carries 分组 and 黑名单), the home bell opens 消息中心 and the ⋯ menu 我的评论.
+  /// Primary utilities kept directly on the 我的 page for one-tap access.
   @ViewBuilder private var libraryLinks: some View {
     let layout = NavigationLayout.read(pageLayout)
-    Section("资料库") {
+    Section("工具与服务") {
       NavigationLink { DeferredPage { AgentChatView() } } label: {
-        SettingsRowLabel(title: "AI Agent 助手", symbol: "sparkles", color: .purple)
-      }
+        HStack {
+          SettingsRowLabel(title: "AI Agent 助手", symbol: "sparkles", color: .purple)
+          Spacer(minLength: 8)
+          Text("对话控制全应用").font(.caption).foregroundStyle(.secondary)
+        }
+      }.piliCompactRowInsets()
       NavigationLink { DeferredPage { ListenView() } } label: {
         SettingsRowLabel(title: "听视频", symbol: "headphones", color: .pink)
-      }
+      }.piliCompactRowInsets()
       if let active = accounts.state.active {
         if !layout.mineTabs.contains(.subscribed) {
           NavigationLink { DeferredPage { Subscriptions(uid: active) } } label: {
             SettingsRowLabel(title: "我的订阅", symbol: "rectangle.stack.fill", color: .orange)
-          }
+          }.piliCompactRowInsets()
         }
         // The bell lives in the home header; without that tab this is its only way in.
         if !layout.tabs.contains(.home) {
@@ -149,40 +133,29 @@ struct ProfileView: View {
                   .background(Color.red, in: Capsule())
               }
             }
-          }
+          }.piliCompactRowInsets()
         }
       }
     }
-    if let active = accounts.state.active {
-      Section("账号与隐私") {
-        NavigationLink { ProfileEditor(uid: active) { Task { await refresh() } } } label: {
-          SettingsRowLabel(title: "账号资料", symbol: "person.crop.circle.fill", color: .blue)
-        }
-        NavigationLink { DeferredPage { LoginDevices(uid: active) } } label: {
-          SettingsRowLabel(title: "登录设备", symbol: "iphone.gen3", color: .indigo)
-        }
-        NavigationLink { DeferredPage { MobileAuthorization(uid: active) } } label: {
-          SettingsRowLabel(title: "移动端授权", symbol: "key.fill", color: .orange)
-        }
-        NavigationLink { DeferredPage { SpacePrivacy(uid: active) } } label: {
-          SettingsRowLabel(title: "空间隐私", symbol: "hand.raised.fill", color: .blue)
-        }
-        if (profile?.vipStatus ?? 0) > 0 { MemberExperienceButton(uid: active) { Task { await refresh() } } }
-        ForEach(AccountLogs.Kind.allCases, id: \.self) { k in
-          NavigationLink { DeferredPage { AccountLogs(kind: k, uid: active) } } label: {
-            SettingsRowLabel(
-              title: k.rawValue,
-              symbol: k == .coin ? "bitcoinsign.circle.fill" : k == .exp ? "chart.line.uptrend.xyaxis" : "location.fill",
-              color: k == .coin ? .yellow : k == .exp ? .green : .gray)
+  }
+  /// Consolidated entry points for account/privacy/records and categorized app settings.
+  private var managementLinks: some View {
+    Section("管理与设置") {
+      NavigationLink {
+        DeferredPage { AccountManagementView(onRefresh: { Task { await refresh() } }) }
+      } label: {
+        HStack {
+          SettingsRowLabel(title: "账号与隐私", symbol: "person.badge.shield.checkmark.fill", color: .indigo)
+          Spacer(minLength: 8)
+          let count = accounts.state.accounts.count
+          if count > 1 {
+            Text("\(count) 个账号").font(.caption).foregroundStyle(.secondary)
           }
         }
-      }
-    } else {
-      Section("隐私") {
-        NavigationLink { DeferredPage { BlacklistView(uid: "") } } label: {
-          SettingsRowLabel(title: "黑名单管理", symbol: "person.crop.circle.badge.xmark", color: .gray)
-        }
-      }
+      }.piliCompactRowInsets()
+      NavigationLink { DeferredPage { SettingsView() } } label: {
+        SettingsRowLabel(title: "应用设置", symbol: "gearshape.fill", color: .gray)
+      }.piliCompactRowInsets()
     }
   }
   private func refresh() async {
@@ -190,36 +163,118 @@ struct ProfileView: View {
       uid: accounts.state.active, history: accounts.state.owner(.history),
       fields: NavigationLayout.read(pageLayout).mineTabs)
   }
-  @ViewBuilder private var accountList: some View {
-    if !accounts.state.accounts.isEmpty {
-      Section("切换账号") {
-        NavigationLink { DeferredPage { AccountRolesPanel() } } label: {
-          SettingsRowLabel(title: "账号用途", symbol: "person.2.fill", color: .indigo)
-        }
-        ForEach(accounts.state.accounts) { a in
-          Button {
-            Task { await accounts.select(a.id) }
-          } label: {
-            HStack(spacing: 12) {
-              Image(systemName: "person.crop.circle.fill").font(.title2).foregroundStyle(.secondary)
-              VStack(alignment: .leading, spacing: 3) {
-                Text(a.id == profile.map({ String($0.mid) }) ? (profile?.uname ?? a.label) : a.label)
-                  .foregroundStyle(.primary)
-                Text("UID " + a.id).font(.caption).foregroundStyle(.secondary)
+}
+
+/// Consolidated secondary page for account switching, profile/privacy, watch history settings, and security logs.
+struct AccountManagementView: View {
+  var onRefresh: (() -> Void)? = nil
+  @EnvironmentObject private var accounts: AccountContext
+  @ObservedObject private var store = ProfileStore.shared
+  @State private var removal: Identity?
+
+  private var profile: AccountProfile? { accounts.state.active.flatMap { store.profiles[$0] } }
+
+  var body: some View {
+    List {
+      if !accounts.state.accounts.isEmpty {
+        Section("账号切换") {
+          ForEach(accounts.state.accounts) { a in
+            Button {
+              Task { await accounts.select(a.id) }
+            } label: {
+              HStack(spacing: 11) {
+                Image(systemName: "person.crop.circle.fill").font(.title3).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                  Text(a.id == profile.map({ String($0.mid) }) ? (profile?.uname ?? a.label) : a.label)
+                    .font(.subheadline).foregroundStyle(.primary)
+                  Text("UID " + a.id).font(.caption2).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if a.id == accounts.state.active {
+                  Image(systemName: "checkmark").font(.subheadline.weight(.semibold)).foregroundStyle(Color.accentColor)
+                }
               }
-              Spacer()
-              if a.id == accounts.state.active { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
             }
-          }.buttonStyle(.borderless).accessibilityAddTraits(a.id == accounts.state.active ? .isSelected : [])
-          .swipeActions { Button("移除", role: .destructive) { removal = a } }
-        }
-        NavigationLink { DeferredPage { QRLoginView() } } label: { SettingsRowLabel(title: "添加账号", symbol: "plus", color: .blue) }
-        if accounts.state.active != nil {
-          Button { Task { await accounts.select(nil) } } label: {
-            SettingsRowLabel(title: "切换到游客模式", symbol: "person.crop.circle.dashed")
+            .buttonStyle(.borderless)
+            .accessibilityAddTraits(a.id == accounts.state.active ? .isSelected : [])
+            .swipeActions { Button("移除", role: .destructive) { removal = a } }
+            .piliCompactRowInsets()
+          }
+          NavigationLink { DeferredPage { AccountRolesPanel() } } label: {
+            SettingsRowLabel(title: "账号用途分配", symbol: "person.2.fill", color: .indigo)
+          }.piliCompactRowInsets()
+          NavigationLink { DeferredPage { QRLoginView() } } label: {
+            SettingsRowLabel(title: "添加账号", symbol: "plus", color: .blue)
+          }.piliCompactRowInsets()
+          if accounts.state.active != nil {
+            Button { Task { await accounts.select(nil) } } label: {
+              SettingsRowLabel(title: "切换到游客模式", symbol: "person.crop.circle.dashed")
+            }.piliCompactRowInsets()
           }
         }
+      } else {
+        Section("登录") {
+          NavigationLink { DeferredPage { QRLoginView() } } label: {
+            SettingsRowLabel(title: "扫码登录哔哩哔哩账号", symbol: "qrcode.viewfinder", color: .blue)
+          }.piliCompactRowInsets()
+        }
       }
+
+      if let active = accounts.state.active {
+        Section("资料与隐私") {
+          NavigationLink { ProfileEditor(uid: active) { onRefresh?() } } label: {
+            SettingsRowLabel(title: "账号资料", symbol: "person.crop.circle.fill", color: .blue)
+          }.piliCompactRowInsets()
+          NavigationLink { DeferredPage { SpacePrivacy(uid: active) } } label: {
+            SettingsRowLabel(title: "空间隐私", symbol: "hand.raised.fill", color: .blue)
+          }.piliCompactRowInsets()
+          NavigationLink { DeferredPage { BlacklistView(uid: active) } } label: {
+            SettingsRowLabel(title: "黑名单管理", symbol: "person.crop.circle.badge.xmark", color: .gray)
+          }.piliCompactRowInsets()
+          if let uid = accounts.state.owner(.history) {
+            NavigationLink { DeferredPage { HistorySettings(uid: uid).id(uid) } } label: {
+              SettingsRowLabel(title: "观看历史设置", symbol: "clock.arrow.circlepath", color: .teal)
+            }.piliCompactRowInsets()
+          }
+        }
+
+        Section("设备安全与记录") {
+          NavigationLink { DeferredPage { LoginDevices(uid: active) } } label: {
+            SettingsRowLabel(title: "登录设备", symbol: "iphone.gen3", color: .indigo)
+          }.piliCompactRowInsets()
+          NavigationLink { DeferredPage { MobileAuthorization(uid: active) } } label: {
+            SettingsRowLabel(title: "移动端授权", symbol: "key.fill", color: .orange)
+          }.piliCompactRowInsets()
+          if (profile?.vipStatus ?? 0) > 0 {
+            MemberExperienceButton(uid: active) { onRefresh?() }.piliCompactRowInsets()
+          }
+          ForEach(AccountLogs.Kind.allCases, id: \.self) { k in
+            NavigationLink { DeferredPage { AccountLogs(kind: k, uid: active) } } label: {
+              SettingsRowLabel(
+                title: k.rawValue,
+                symbol: k == .coin ? "bitcoinsign.circle.fill" : k == .exp ? "chart.line.uptrend.xyaxis" : "location.fill",
+                color: k == .coin ? .yellow : k == .exp ? .green : .gray)
+            }.piliCompactRowInsets()
+          }
+        }
+      } else {
+        Section("隐私") {
+          NavigationLink { DeferredPage { BlacklistView(uid: "") } } label: {
+            SettingsRowLabel(title: "黑名单管理", symbol: "person.crop.circle.badge.xmark", color: .gray)
+          }.piliCompactRowInsets()
+        }
+      }
+    }
+    .listStyle(.insetGrouped)
+    .piliCompactSettingsList()
+    .navigationTitle("账号与隐私")
+    .navigationBarTitleDisplayMode(.inline)
+    .confirmationDialog(
+      "从此设备移除账号？",
+      isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }),
+      presenting: removal
+    ) { a in
+      Button("移除", role: .destructive) { Task { await accounts.forget(a.id) } }
     }
   }
 }

@@ -128,8 +128,13 @@ import SwiftUI
 
   // MARK: - Core Multi-Round Agent Loop
 
+  private var effectiveVideoContext: AgentVideoContext? {
+    videoContext ?? AgentAppBridge.shared.activeVideoContext
+  }
+
   private func runAgentLoop(config: AgentConfig, apiKey: String) async {
-    let tools = AgentTools.schemas(hasVideoContext: videoContext != nil)
+    let activeCtx = effectiveVideoContext
+    let tools = AgentTools.schemas(hasVideoContext: activeCtx != nil)
     let systemPrompt = buildSystemPrompt(config: config)
     let maxRounds = min(16, max(2, config.maxToolRounds))
 
@@ -238,7 +243,7 @@ import SwiftUI
           do {
             let outcome = try await AgentTools.execute(
               call: call,
-              videoContext: videoContext,
+              videoContext: effectiveVideoContext,
               accountID: accountID,
               permissionMode: config.permissionMode)
             let elapsed = started.duration(to: .now)
@@ -388,7 +393,7 @@ import SwiftUI
   }
 
   func applySkipSegmentsCard(messageID: UUID, cardID: UUID) {
-    guard let ctx = videoContext,
+    guard let ctx = effectiveVideoContext,
       let m = conversation.messages.firstIndex(where: { $0.id == messageID }),
       let c = conversation.messages[m].cards.firstIndex(where: { $0.id == cardID }),
       case .skipSegments(let id, let bvid, var items) = conversation.messages[m].cards[c]
@@ -398,6 +403,23 @@ import SwiftUI
     conversation.messages[m].cards[c] = .skipSegments(id: id, bvid: bvid, items: items)
     persist()
     AppToast.show(added > 0 ? "已应用 \(added) 个跳过片段" : "片段已在播放器中生效")
+  }
+
+  func undoSettingsChange(messageID: UUID, cardID: UUID, receiptID: UUID) {
+    guard let m = conversation.messages.firstIndex(where: { $0.id == messageID }),
+      let c = conversation.messages[m].cards.firstIndex(where: { $0.id == cardID }),
+      case .settingsChanged(let id, let storedReceipt, let items, let undone) = conversation.messages[m].cards[c],
+      !undone
+    else { return }
+    let ok = AgentAppSettings.shared.undo(receiptID: receiptID)
+    if ok {
+      conversation.messages[m].cards[c] = .settingsChanged(
+        id: id, receiptID: storedReceipt, items: items, undone: true)
+      persist()
+      AppToast.show("已撤销本次 \(items.count) 项设置更改")
+    } else {
+      AppToast.show("该设置变更已过期或已被撤销")
+    }
   }
 
   // MARK: - Helpers
@@ -433,27 +455,27 @@ import SwiftUI
   private func buildSystemPrompt(config: AgentConfig) -> String {
     var parts: [String] = [
       """
-      你是内置在「轻哩 LiLite」（B 站 iOS 客户端）里的 AI Agent 助手。
-      核心原则：
+      你是内置在「轻哩 LiLite」（B 站 iOS 26 客户端）里的全能 AI Agent 助手，拥有直接接管和操作整个软件的能力。
+      核心能力与执行原则：
       1. 回答使用简洁、清晰的中文，善用条理化要点，不啰嗦。
-      2. 凡是涉及视频事实、字幕内容、评论区观点、搜索或用户收藏/稍后再看数据时，优先调用对应工具查证，不要凭空编造。
-      3. 引用视频中的具体时刻时，统一使用 [MM:SS] 或 [H:MM:SS] 格式（例如 [03:25]），客户端会自动将其转为可点击跳转的按钮。
-      4. 引用其他视频时，附上准确 BV 号（如 BV1xx411c7mD）。
-      5. 当用户要求「找广告/恰饭/跳过片头片尾」时，先读取字幕定位起止秒数，再调用 mark_skip_segments 写入播放器进度条。
-      6. 写入/修改用户 B 站数据（稍后再看、点赞、收藏）时，直接调用相应工具；客户端会根据用户权限模式自动处理确认预览。
+      2. 【接管应用设置】只要用户提出任何偏好或软件设置需求（如深色/纯黑主题、换主题色、120Hz、底部 Dock 收起、默认倍速/画质/内核、后台播放/画中画、空降助手、弹幕透明度/区域/过滤、推荐/评论/动态过滤、搜索热搜、未读角标等），直接先调用 list_app_settings 确认精确 key，再调用 update_app_settings 一次性批量完成修改，不要让用户自己手动点设置菜单！
+      3. 【接管页面与播放控制】用户要求打开某个页面、切换 Tab、看某个视频/UP主/直播间、控制播放器（播放/暂停/倍速/跳转/音量/画质/字幕/弹幕/全屏/切分P）、设睡眠定时关闭、控制听视频队列、切换账号或清理缓存时，直接调用对应工具立即执行（navigate_app / control_player / manage_sleep_timer / control_listen_queue / manage_accounts / clear_app_cache）。
+      4. 【查证事实】凡涉及视频内容、字幕、评论、弹幕、搜索、动态、直播、关注/粉丝、历史或收藏夹，优先调用对应工具查证，不要凭空编造。
+      5. 【时间戳与视频引用】引用视频时刻统一用 [MM:SS] 或 [H:MM:SS] 格式（如 [03:25]）；引用视频附上准确 BV 号。找广告/恰饭时先看字幕，再调用 mark_skip_segments 写入进度条。
+      6. 【B 站账号写操作】点赞、投币、一键三连、收藏、新建收藏夹、稍后再看、关注/取关/拉黑、发评论、发弹幕、暂停/删除观看历史时，直接调用相应工具；客户端会自动按用户权限模式处理预览确认和撤销。
       """
     ]
-    if let ctx = videoContext {
+    if let ctx = effectiveVideoContext {
       parts.append("""
       当前视频上下文：
       - 标题：\(ctx.video.title)
       - BV 号：\(ctx.video.bvid)
       - UP 主：\(ctx.video.owner?.name ?? "未知")\(ctx.video.owner?.mid.map { "（UID \($0)）" } ?? "")
       - 当前播放进度：\(clockText(ctx.currentSeconds))（\(Int(ctx.currentSeconds)) 秒）/ 总时长 \(clockText(ctx.durationSeconds))
-      当用户问“这里/刚才/这个视频/画面里”时，默认指向上述当前视频。
+      当用户问“这里/刚才/这个视频/画面里”或要求调倍速/切画质/开关弹幕/发弹幕/三连时，默认指向上述当前视频。
       """)
     } else {
-      parts.append("当前处于全局 Agent 模式（不在具体视频页内）。")
+      parts.append("当前处于全局 Agent 模式（可控制整个应用设置、页面跳转、听视频、睡眠定时、账号切换与所有 B 站读写操作）。")
     }
     let persona = config.systemPersona.trimmingCharacters(in: .whitespacesAndNewlines)
     if !persona.isEmpty {
