@@ -1,0 +1,141 @@
+name: Promote Prerelease IPA to Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Formal release tag (e.g. v1.0.26-ios26.1)"
+        required: true
+        type: string
+      title:
+        description: "Release title (optional, keeps existing if release exists)"
+        required: false
+        type: string
+      notes:
+        description: "Release notes (optional, keeps existing if release exists)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  promote-ipa:
+    name: Attach latest IPA to formal release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Promote IPA from prerelease (or latest successful build)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_TITLE: ${{ inputs.title }}
+          INPUT_NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if [ -z "$TAG" ] || [ "$TAG" = "prerelease" ]; then
+            echo "Refusing to promote invalid tag: '$TAG'" >&2
+            exit 1
+          fi
+
+          WORK="/tmp/promote-ipa"
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+
+          # 1. Prefer the rolling prerelease IPA; if prerelease does not exist yet,
+          #    bootstrap it from the latest successful Build iOS IPA workflow run.
+          IPA_SRC=""
+          if gh release download prerelease -R "${GITHUB_REPOSITORY}" --pattern '*.ipa' -D "$WORK" >/dev/null 2>&1; then
+            IPA_SRC=$(find "$WORK" -maxdepth 2 -name '*.ipa' | head -n 1 || true)
+          fi
+
+          if [ -z "$IPA_SRC" ]; then
+            echo "No IPA in prerelease yet; fetching latest successful build-ios.yml artifact..."
+            RUN_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?status=success&per_page=20" \
+              --jq '[.workflow_runs[] | select(.path == ".github/workflows/build-ios.yml")][0] | {id: .id, sha: .head_sha, branch: .head_branch}')
+            RUN_ID=$(echo "$RUN_JSON" | jq -r '.id // empty')
+            RUN_SHA=$(echo "$RUN_JSON" | jq -r '.sha // empty')
+            RUN_BRANCH=$(echo "$RUN_JSON" | jq -r '.branch // "feat/ios26-ai-agent"')
+            if [ -z "$RUN_ID" ]; then
+              echo "No successful build-ios.yml run found to source IPA from." >&2
+              exit 1
+            fi
+            echo "Downloading IPA artifact from run #${RUN_ID} (${RUN_SHA})..."
+            gh run download "$RUN_ID" -R "${GITHUB_REPOSITORY}" -D "$WORK/artifact"
+            IPA_SRC=$(find "$WORK/artifact" -name '*.ipa' | head -n 1 || true)
+            if [ -z "$IPA_SRC" ]; then
+              echo "Downloaded artifact contained no .ipa file." >&2
+              exit 1
+            fi
+
+            PRE_NAME="LiLite-iOS26-unsigned.ipa"
+            cp "$IPA_SRC" "$WORK/${PRE_NAME}"
+            SHORT_SHA="${RUN_SHA:0:7}"
+            BUILD_TIME=$(date -u +"%Y-%m-%d %H:%M UTC")
+            RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}"
+            printf '%s\n' \
+              '此预发布版本在每次编译完成后自动覆盖更新，始终保留最新一份免签 `.ipa` 安装包。' \
+              '' \
+              "- **构建提交**：\`${SHORT_SHA}\`（分支 \`${RUN_BRANCH}\`）" \
+              "- **更新时间**：${BUILD_TIME}" \
+              "- **构建记录**：[Actions #${RUN_ID}](${RUN_URL})" \
+              > "$WORK/pre-notes.md"
+
+            if gh release view prerelease -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              gh release upload prerelease "$WORK/${PRE_NAME}" -R "${GITHUB_REPOSITORY}" --clobber
+              gh release edit prerelease -R "${GITHUB_REPOSITORY}" \
+                --prerelease \
+                --title "LiLite iOS 26 预览版 (prerelease)" \
+                --notes-file "$WORK/pre-notes.md"
+            else
+              gh release create prerelease "$WORK/${PRE_NAME}" -R "${GITHUB_REPOSITORY}" \
+                --prerelease \
+                --target "${RUN_SHA}" \
+                --title "LiLite iOS 26 预览版 (prerelease)" \
+                --notes-file "$WORK/pre-notes.md"
+            fi
+          fi
+
+          ASSET_NAME="LiLite-${TAG}-unsigned.ipa"
+          ASSET_PATH="$WORK/${ASSET_NAME}"
+          cp "$IPA_SRC" "$ASSET_PATH"
+          ls -lh "$ASSET_PATH"
+
+          # Wait briefly in case gh release create just pushed the tag moments before committing the release object.
+          FOUND_RELEASE=0
+          for _ in 1 2 3 4 5; do
+            if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              FOUND_RELEASE=1
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$FOUND_RELEASE" = "1" ]; then
+            OLD_ASSETS=$(gh release view "$TAG" -R "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')
+            for old in $OLD_ASSETS; do
+              if [ "$old" != "$ASSET_NAME" ]; then
+                gh release delete-asset "$TAG" "$old" -R "${GITHUB_REPOSITORY}" --yes || true
+              fi
+            done
+            gh release upload "$TAG" "$ASSET_PATH" -R "${GITHUB_REPOSITORY}" --clobber
+            EDIT_ARGS=(--prerelease=false --latest)
+            if [ -n "$INPUT_TITLE" ]; then EDIT_ARGS+=(--title "$INPUT_TITLE"); fi
+            if [ -n "$INPUT_NOTES" ]; then EDIT_ARGS+=(--notes "$INPUT_NOTES"); fi
+            gh release edit "$TAG" -R "${GITHUB_REPOSITORY}" "${EDIT_ARGS[@]}"
+          else
+            TITLE="${INPUT_TITLE:-LiLite ${TAG}}"
+            NOTES="${INPUT_NOTES:-由最新 prerelease 预发布版本晋升生成的正式安装包。}"
+            gh release create "$TAG" "$ASSET_PATH" -R "${GITHUB_REPOSITORY}" \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              --latest
+          fi
+
+          echo "Promoted ${ASSET_NAME} to release ${TAG} successfully."
