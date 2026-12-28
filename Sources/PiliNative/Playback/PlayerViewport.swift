@@ -232,83 +232,91 @@ struct Theater: View {
     } message: { Text(pipError ?? "") }
   }
   var body: some View {
-    lockOfferTiming(stage)
-    .onReceive(NotificationCenter.default.publisher(for: .piliStartPictureInPicture)) { n in
-      if (n.object as AnyObject?) === player { resetZoom() }
-    }
-    .onReceive(NotificationCenter.default.publisher(for: .piliMPVPiPError)) { n in
-      if (n.object as AnyObject?) === player { pipError = "画中画启动失败，请稍后重试" }
-    }
-    .onChange(of: pinchActive) { _, active in
-      if !active && (touch.pinching || initialZoom != nil) {
-        touch.ignorePanBefore = ProcessInfo.processInfo.systemUptime + 0.15
-        initialZoom = nil
-        touch.pinching = false
-        wake()
+    controlAutoHide(gestureRecovery(lockOfferTiming(stage)))
+      .modifier(lockFollowing)
+  }
+  /// Gesture and foreground/background lifecycle recovery (split from `body` for the type checker).
+  private func gestureRecovery<V: View>(_ content: V) -> some View {
+    content
+      .onReceive(NotificationCenter.default.publisher(for: .piliStartPictureInPicture)) { n in
+        if (n.object as AnyObject?) === player { resetZoom() }
       }
-    }
-    .onChange(of: scenePhase) { _, phase in
-      resetTransientTouch()
-      if phase == .active { wake() }
-    }
-    .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
-      resetTransientTouch()
-    }
-    .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-      resetTransientTouch()
-      wake()
-    }
-    .onChange(of: ObjectIdentifier(player)) { _, _ in
-      clock.attach(player)
-      wake()
-    }
-    .onChange(of: clock.item) { _, _ in
-      resetZoom()
-      visible = true
-      wake()
-    }
-    .onChange(of: showsControls) { _, v in
-      if !v { system = false }
-      visible = v
-      wake()
-    }
-    .onChange(of: shrinks) { _, enabled in if !enabled && zoom.scale < 1 { resetZoom() } }
-    .onChange(of: clock.playing) { _, _ in wake() }
-    .onChange(of: controlsFocused) { _, _ in wake() }
-    .onChange(of: longer) { _, _ in wake() }
-    .onChange(of: voiceOver) { _, on in
-      if on { visible = true }
-      wake()
-    }
-    .onDisappear {
-      clock.close()
-      resetTransientTouch()
-      touch.reveal = nil
-    }
-    // The official client's auto-hide: 3 s after the controls come up, and only while playing —
-    // paused, they stay until tapped away. Resuming restarts the timer (clock.playing above).
-    .task(id: pulse) {
-      guard visible, !system, showsControls, !editing, panel == nil else { return }
-      do { try await Task.sleep(for: .seconds(longer ? 30 : 3)) } catch { return }
-      if ProcessInfo.processInfo.systemUptime < holdUntil {
-        pulse &+= 1
-        return
+      .onReceive(NotificationCenter.default.publisher(for: .piliMPVPiPError)) { n in
+        if (n.object as AnyObject?) === player { pipError = "画中画启动失败，请稍后重试" }
       }
-      guard !Task.isCancelled, clock.playing, panel == nil, !editing else { return }
-      let touching: Bool = touch.pinching || touch.horizontalSeek != nil
-      let reading: Bool = controlsFocused || voiceOver
-      if !touching && !reading { visible = false }
-    }
-    // A seek by sliding over the picture puts the controls away when it ends, as the official
-    // client does. Defer so the active drag gesture finishes cleanly before controls unmount.
-    .onChange(of: touch.horizontalSeek == nil) { _, ended in
-      if ended, visible, !voiceOver, panel == nil {
-        afterTouch {
-          if touch.horizontalSeek == nil, visible, !voiceOver, panel == nil { visible = false }
+      .onChange(of: pinchActive) { _, active in
+        if !active && (touch.pinching || initialZoom != nil) {
+          touch.ignorePanBefore = ProcessInfo.processInfo.systemUptime + 0.15
+          initialZoom = nil
+          touch.pinching = false
+          wake()
         }
       }
-    }
-    .modifier(lockFollowing)
+      .onChange(of: scenePhase) { _, phase in
+        resetTransientTouch()
+        if phase == .active { wake() }
+      }
+      .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+        resetTransientTouch()
+      }
+      .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+        resetTransientTouch()
+        wake()
+      }
+      .onDisappear {
+        clock.close()
+        resetTransientTouch()
+        touch.reveal = nil
+      }
+  }
+  /// Player state bindings and auto-hide timer (split from `body` for the type checker).
+  private func controlAutoHide<V: View>(_ content: V) -> some View {
+    content
+      .onChange(of: ObjectIdentifier(player)) { _, _ in
+        clock.attach(player)
+        wake()
+      }
+      .onChange(of: clock.item) { _, _ in
+        resetZoom()
+        visible = true
+        wake()
+      }
+      .onChange(of: showsControls) { _, v in
+        if !v { system = false }
+        visible = v
+        wake()
+      }
+      .onChange(of: shrinks) { _, enabled in if !enabled && zoom.scale < 1 { resetZoom() } }
+      .onChange(of: clock.playing) { _, _ in wake() }
+      .onChange(of: controlsFocused) { _, _ in wake() }
+      .onChange(of: longer) { _, _ in wake() }
+      .onChange(of: voiceOver) { _, on in
+        if on { visible = true }
+        wake()
+      }
+      // The official client's auto-hide: 3 s after the controls come up, and only while playing —
+      // paused, they stay until tapped away. Resuming restarts the timer (clock.playing above).
+      .task(id: pulse) {
+        guard visible, !system, showsControls, !editing, panel == nil else { return }
+        do { try await Task.sleep(for: .seconds(longer ? 30 : 3)) } catch { return }
+        if ProcessInfo.processInfo.systemUptime < holdUntil {
+          pulse &+= 1
+          return
+        }
+        guard !Task.isCancelled, clock.playing, panel == nil, !editing else { return }
+        let touching: Bool = touch.pinching || touch.horizontalSeek != nil
+        let reading: Bool = controlsFocused || voiceOver
+        if !touching && !reading { visible = false }
+      }
+      // A seek by sliding over the picture puts the controls away when it ends, as the official
+      // client does. Defer so the active drag gesture finishes cleanly before controls unmount.
+      .onChange(of: touch.horizontalSeek == nil) { _, ended in
+        if ended, visible, !voiceOver, panel == nil {
+          afterTouch {
+            if touch.horizontalSeek == nil, visible, !voiceOver, panel == nil { visible = false }
+          }
+        }
+      }
   }
   /// The lock offer and the locked state (split from `body` for the type checker).
   private var lockFollowing: LockFollowing {

@@ -173,18 +173,25 @@ import UIKit
     let hysteresis = min(4.0, seconds / 4.0)
     let sync = PresentationMode.current
     let filters = AudioFilterChoice.current(volume)
-    let options = [
-      "hwdec": inactive && preferredHardware != "no" ? "videotoolbox-copy" : preferredHardware,
-      "sws-fast": "yes", "sws-scaler": "bilinear",
-      "cache": "yes", "cache-secs": String(format: "%.3f", seconds),
+    let hwdec: String = inactive && preferredHardware != "no" ? "videotoolbox-copy" : preferredHardware
+    let maxBytes = max(4 * 1024 * 1024, buffer)
+    let backBytes = max(4 * 1024 * 1024, min(buffer, 16 * 1024 * 1024))
+    let videoSync: String = sync == .system ? PresentationMode.resample.rawValue : sync.rawValue
+    let af: String = filters.isEmpty ? "" : "lavfi=[\(filters)]"
+    let options: [String: String] = [
+      "hwdec": hwdec,
+      "sws-fast": "yes",
+      "sws-scaler": "bilinear",
+      "cache": "yes",
+      "cache-secs": String(format: "%.3f", seconds),
       "demuxer-hysteresis-secs": String(format: "%.3f", hysteresis),
-      "demuxer-max-bytes": String(max(4 * 1024 * 1024, buffer)),
-      "demuxer-max-back-bytes": String(max(4 * 1024 * 1024, min(buffer, 16 * 1024 * 1024))),
+      "demuxer-max-bytes": String(maxBytes),
+      "demuxer-max-back-bytes": String(backBytes),
       "speed": String(normalSpeed),
       // "系统自动" on mpv is the original's default, display-resample.
-      "video-sync": sync == .system ? PresentationMode.resample.rawValue : sync.rawValue,
+      "video-sync": videoSync,
       "autosync": String(PresentationMode.smoothing),
-      "af": filters.isEmpty ? "" : "lavfi=[\(filters)]",
+      "af": af,
     ]
     activateAudio()
     let ready = renderer.prepareForLoad()
