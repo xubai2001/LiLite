@@ -901,6 +901,7 @@ struct AgentSettingsChangeReceipt: Sendable {
     let replySortOptions: [(Int, String)] = [(0, "按时间"), (1, "按热度")]
     let dynamicFeedOptions: [(Int, String)] = [(0, "全部"), (1, "投稿视频"), (2, "番剧"), (3, "专栏")]
     var r: [Descriptor] = []
+    r.append(doubleSetting(key: ReplyTypography.scaleKey, title: "评论字号缩放", category: cat, defaultValue: 1.0, range: ReplyTypography.range, keywords: "评论 字体 字号 大小 缩放"))
     r.append(enumIntSetting(key: "reply.mainSort", title: "评论区默认排序", category: cat, defaultValue: 1, options: replySortOptions, keywords: "评论 排序 热门 最新"))
     r.append(boolSetting(key: "reply.openFirst", title: "进入视频默认展示评论区", category: cat, defaultValue: false, keywords: "默认 评论区"))
     r.append(boolSetting(key: "reply.edgeDismiss", title: "评论页支持侧滑返回", category: cat, defaultValue: true, keywords: "评论 侧滑 返回"))

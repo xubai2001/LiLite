@@ -425,6 +425,8 @@ struct Discussion: View {
   @State private var writing = false
   /// 评论设置 › 滚动时隐藏发评论按钮; off keeps the floating composer on screen.
   @AppStorage(ReplyComposerButton.autoHideKey) private var composerAutoHide = true
+  @AppStorage(ReplyTypography.scaleKey) private var replyFontScale = 1.0
+  @Environment(\.piliTypeface) private var typeface
   @State private var anchorGlow = true
   @State private var composerScroll = ComposerScroll()
   private func setComposerHidden(_ value: Bool) {
@@ -1093,11 +1095,13 @@ struct Discussion: View {
       in: RoundedRectangle(cornerRadius: 8, style: .continuous))
   }
   private func previewLine(_ child: Reply) -> some View {
+    let scale = ReplyTypography.clamp(replyFontScale)
+    let font = Font(typeface.uiFont(.subheadline, scale: scale))
     let name = Text(child.member?.uname ?? "用户").foregroundStyle(.tint)
     let up = child.mid != nil && child.mid == subjectOwner ? Text(" UP").font(.caption2.weight(.bold)).foregroundStyle(.pink) : Text("")
     let pictures = (child.content.pictures?.count ?? 0) > 0 ? Text(" [图片]").foregroundStyle(.secondary) : Text("")
     return (name + up + Text(": ") + Text(child.content.message).foregroundStyle(.primary.opacity(0.85)) + pictures)
-      .font(.subheadline).lineSpacing(2).lineLimit(2).multilineTextAlignment(.leading)
+      .font(font).lineSpacing(2 * max(1, CGFloat(scale))).lineLimit(2).multilineTextAlignment(.leading)
   }
   @ViewBuilder private func replyActions(_ r: Reply) -> some View {
     HStack(spacing: 14) {

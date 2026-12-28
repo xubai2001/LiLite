@@ -118,8 +118,12 @@ final class MPVCore: @unchecked Sendable {
       self.publish()
     }
   }
-  func rebindVideo(hardware: String, enabled: Bool, position: Double, rate: Double, host: Double) {
+  func rebindVideo(
+    hardware: String, enabled: Bool, position: Double, rate: Double, host: Double,
+    after ready: DispatchGroup? = nil
+  ) {
     queue.async { [weak self] in
+      ready?.wait()
       guard let self, !self.stopped, self.active, let handle = self.handle else { return }
       // Freeing an active render context clears the selected track but leaves the
       // vid option at auto. Writing auto again alone is a no-op in mpv 0.41.

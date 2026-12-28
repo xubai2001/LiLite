@@ -459,8 +459,9 @@ private struct ZoomSpring {
     floor.backgroundColor = own ?? .systemBackground
     stage.insertSubview(floor, belowSubview: page)
     marked = Self.hero(in: page, home: home)
-    // Remembered as a page first lays it out; later it may have grown (a portrait video's player).
-    if let marked { CardZoom.heroes[Self.key(home.size)] = marked }
+    // Remembered only for landscape-proportioned player rects; a portrait video that opens tall
+    // from frame 0 must not overwrite the cached 16:9 landing rect for subsequent landscape cards.
+    if let marked, marked.width > marked.height * 1.1 { CardZoom.heroes[Self.key(home.size)] = marked }
     open = ZoomPose(clip: home, radius: Self.screenRadius(stage, home), map: .identity, dim: 0.18, under: 0.96)
     dress()
   }
@@ -530,7 +531,7 @@ private struct ZoomSpring {
     if marked != nil { return true }
     if let hero = Self.hero(in: page, home: home) {
       marked = hero
-      if opening { CardZoom.heroes[Self.key(home.size)] = hero }
+      if opening, hero.width > hero.height * 1.1 { CardZoom.heroes[Self.key(home.size)] = hero }
       return true
     }
     return Self.count(page, upTo: 9) >= 9

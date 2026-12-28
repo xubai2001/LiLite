@@ -36,6 +36,7 @@ struct NativePrefs: Codable {
   var controls: PlayerPreferenceValues?
   var recommendation: RecommendationRules?
   var replyFilter: ReplyFilterRules?
+  var replyFontScale: Double?
   var networkMedia: NetworkMediaRules?
   var sponsorRules: SponsorRules?
   var episodeSkip: String?
@@ -91,6 +92,7 @@ struct NativePrefs: Codable {
     p.controls = PlayerPreferenceValues.current(d)
     p.recommendation = RecommendationRules.current(d)
     p.replyFilter = ReplyFilterRules.current(d)
+    p.replyFontScale = ReplyTypography.current(d)
     p.sponsorRules = SponsorRules.current(d).padded()
     p.networkMedia = NetworkMediaRules.current(d)
     p.quality = p.networkMedia?.wifiVideo
@@ -146,6 +148,7 @@ struct NativePrefs: Codable {
     try controls?.validate()
     try recommendation?.validate()
     try replyFilter?.validate()
+    guard ReplyTypography.range.contains(replyFontScale ?? 1.0) else { throw ServiceError("评论字号设置无效") }
     try networkMedia?.validate()
     try sponsorRules?.validate()
   }
@@ -166,6 +169,7 @@ struct NativePrefs: Codable {
     d.set(mediaBytes, forKey: NetworkMediaRules.key)
     if let recommendationBytes { d.set(recommendationBytes, forKey: RecommendationRules.key) }
     if let replyBytes { d.set(replyBytes, forKey: ReplyFilterRules.key) }
+    if let replyFontScale { d.set(replyFontScale, forKey: ReplyTypography.scaleKey) }
     if let styleBytes { d.set(styleBytes, forKey: DanmakuStyle.key) }
     if let layoutBytes { d.set(layoutBytes, forKey: NavigationLayout.key) }
     d.set(dynamicRegex ?? "", forKey: "social.dynamicRegex")

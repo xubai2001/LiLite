@@ -33,6 +33,7 @@ final class MPVRenderer: @unchecked Sendable {
     self.core = core
     suspended = !active
     desiredSuspended = !active
+    glBlocked = !active
     let source = DispatchSource.makeUserDataAddSource(queue: queue)
     source.setEventHandler { [weak self] in self?.draw() }
     updates = source
@@ -76,6 +77,10 @@ final class MPVRenderer: @unchecked Sendable {
     queue.async { [self] in
       defer { ready.leave() }
       guard !closed, !pageReleased else { return }
+      suspendLock.lock()
+      let blocked = glBlocked
+      suspendLock.unlock()
+      if !suspended && blocked { return }
       _ = initialize()
       if !suspended { EAGLContext.setCurrent(nil) }
     }
@@ -87,7 +92,14 @@ final class MPVRenderer: @unchecked Sendable {
   func detach(_ id: UUID) {
     queue.async { [self] in
       guard let surface = surfaces.removeValue(forKey: id) else { return }
-      if !suspended { EAGLContext.setCurrent(gl); destroy(surface); EAGLContext.setCurrent(nil) }
+      suspendLock.lock()
+      let blocked = glBlocked
+      suspendLock.unlock()
+      if !suspended && !blocked, let gl {
+        EAGLContext.setCurrent(gl)
+        destroy(surface)
+        EAGLContext.setCurrent(nil)
+      }
     }
   }
   private func destroy(_ surface: Surface) {
@@ -98,6 +110,10 @@ final class MPVRenderer: @unchecked Sendable {
     surface.dirty = true
   }
   private func draw(force: Bool = false) {
+    suspendLock.lock()
+    let blocked = glBlocked
+    suspendLock.unlock()
+    if !suspended && blocked { return }
     guard !closed, !pageReleased, context != nil || !surfaces.isEmpty || frames?.active == true,
       initialize(), let context else { return }
     if !suspended { EAGLContext.setCurrent(gl) }
@@ -105,7 +121,7 @@ final class MPVRenderer: @unchecked Sendable {
     let flags = mpv_render_context_update(context)
     guard force || flags & UInt64(MPV_RENDER_UPDATE_FRAME.rawValue) != 0 else { return }
     if suspended {
-      // Never submit GL work while inactive/backgrounded. VideoToolbox-copy still decodes
+      // Never submit GL work while backgrounded. VideoToolbox-copy still decodes
       // in hardware; libmpv's SW renderer scales/converts directly into our small PiP lease.
       if let frames, let buffer = frames.next(force: force) {
         CVPixelBufferLockBaseAddress(buffer, [])
@@ -207,26 +223,39 @@ final class MPVRenderer: @unchecked Sendable {
   }
   private let suspendLock = NSLock()
   private var desiredSuspended = false
-  func setSuspended(_ value: Bool) {
-    // Coalesce asynchronously on the render queue so willResignActive/didBecomeActive NEVER
-    // block the main thread or AB-BA deadlock against CAEAGLLayer / CoreAnimation / libmpv.
+  private var glBlocked = false
+  /// Suspends GLES rendering on real background entry (`didEnterBackground`) and restores it on
+  /// foreground return (`willEnterForeground` / `didBecomeActive`). Foreground-inactive transitions
+  /// (Control Center, screenshot capture) never call this, keeping playback smooth with zero blanking.
+  @discardableResult func setSuspended(_ value: Bool, wait: Bool = false) -> DispatchGroup {
     suspendLock.lock()
     desiredSuspended = value
+    glBlocked = value
     suspendLock.unlock()
+    let done = DispatchGroup()
+    done.enter()
     queue.async { [self] in
+      defer { done.leave() }
       suspendLock.lock()
       let target = desiredSuspended
       suspendLock.unlock()
       guard suspended != target, !closed else { return }
-      releaseContext()
+      releaseContext(finish: target)
       suspended = target
       guard !pageReleased else { return }
       _ = initialize()
       if !target {
         EAGLContext.setCurrent(nil)
-        draw(force: true)
+        // Do NOT force-draw here: mpv has not yet decoded the post-rebind frame, so forcing a draw
+        // into a fresh renderbuffer would immediately paint solid black over the last valid picture.
       }
     }
+    if value && wait {
+      // Drain GL teardown synchronously before didEnterBackground returns (normally <5 ms),
+      // while capping the wait so CoreAnimation lock contention can never deadlock the main thread.
+      _ = done.wait(timeout: .now() + .milliseconds(300))
+    }
+    return done
   }
   func close(_ completion: @escaping () -> Void) {
     queue.async { [self] in
@@ -241,7 +270,7 @@ final class MPVRenderer: @unchecked Sendable {
       completion()
     }
   }
-  private func releaseContext() {
+  private func releaseContext(finish: Bool = false) {
     if let gl { EAGLContext.setCurrent(gl) }
     if let context {
       mpv_render_context_set_update_callback(context, nil, nil)
@@ -251,7 +280,7 @@ final class MPVRenderer: @unchecked Sendable {
     if gl != nil {
       surfaces.values.forEach(destroy)
       textureCache = nil
-      glFlush()
+      if finish { glFinish() } else { glFlush() }
       EAGLContext.setCurrent(nil)
     }
     gl = nil

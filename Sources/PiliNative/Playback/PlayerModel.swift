@@ -294,9 +294,11 @@ final class PlayerModel: ObservableObject {
   private var bulletTask: Task<Void, Never>?
   func load(
     _ bvid: String, cid: Int64, aid: Int64? = nil, start: Double? = nil, rememberPart: Bool = false,
-    playNow: Bool = false, mediaTitle: SystemMediaTitle? = nil, step: ((Bool) -> Void)? = nil
+    playNow: Bool = false, mediaTitle: SystemMediaTitle? = nil, step: ((Bool) -> Void)? = nil,
+    expectedSize: CGSize = .zero
   ) async {
     stop()
+    if expectedSize.width > 0 && expectedSize.height > 0 { pictureSize = expectedSize }
     wantsStart = false
     let gen = generation
     let user = try? await AccountJar.shared.current()?.id
@@ -939,7 +941,10 @@ final class PlayerModel: ObservableObject {
         guard let videoURL = videoURLs.first, audio == nil || !audioURLs.isEmpty else {
           throw ServiceError("没有可播放的音视频地址")
         }
-        clearItem()
+        clearItem(keepPictureSize: true)
+        if pictureSize == .zero, let w = stream.width, let h = stream.height, w > 0, h > 0 {
+          pictureSize = CGSize(width: w, height: h)
+        }
         if let candidate { adoptFormats(candidate) }
         quality = id
         audioID = audio?.id
@@ -966,7 +971,10 @@ final class PlayerModel: ObservableObject {
         newBridge.close()
         return
       }
-      clearItem()
+      clearItem(keepPictureSize: true)
+      if pictureSize == .zero, let w = stream.width, let h = stream.height, w > 0, h > 0 {
+        pictureSize = CGSize(width: w, height: h)
+      }
       bridge = newBridge
       if let candidate { adoptFormats(candidate) }
       quality = id
@@ -1311,7 +1319,11 @@ final class PlayerModel: ObservableObject {
     }
     seconds = t
   }
-  private func clearItem() {
+  func seedPictureSize(_ size: CGSize) {
+    guard size.width > 0, size.height > 0, pictureSize == .zero else { return }
+    pictureSize = size
+  }
+  private func clearItem(keepPictureSize: Bool = false) {
     PictureSession.shared(engine).cancelSeek(for: engine.playbackItem)
     pendingSeek = nil
     itemStamp = UUID()
@@ -1321,7 +1333,7 @@ final class PlayerModel: ObservableObject {
     ready = false
     sizeObserver?.invalidate()
     sizeObserver = nil
-    pictureSize = .zero
+    if !keepPictureSize { pictureSize = .zero }
     bridge?.close()
     bridge = nil
     legacyBridge?.close(); legacyBridge = nil; legacyPlan = nil

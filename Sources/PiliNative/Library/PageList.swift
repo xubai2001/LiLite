@@ -295,7 +295,7 @@ struct VideoLink: View {
   /// Inside one creator's space every row has the same author; show the date in its place.
   var hidesOwner = false
   var body: some View {
-    PlainRowLink {
+    PlainRowLink(onPress: { ArchiveDetailPrefetch.shared.warm(video.bvid) }) {
       DetailView(initial: video)
     } label: {
       MediaRow(

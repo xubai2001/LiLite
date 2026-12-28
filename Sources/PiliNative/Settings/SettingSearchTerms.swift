@@ -119,6 +119,7 @@ ReplyFilterPanel/楼中楼	reply2SortType 楼中楼评论展示	reply.detailSort
 ReplyFilterPanel/点按预览正文表情	enableEmoteTooltip 点击表情显示 Tooltip	emote.preview	false
 ReplyFilterPanel/视频详情默认显示评论	defaultShowComment 在视频详情页默认切换至评论区页（仅Tab型布局 默认展示评论区	reply.openFirst	false
 ReplyFilterPanel/评论关键词搜索	enableWordRe 展示评论区搜索关键词 评论区搜索关键词	reply.wordSearch	false
+ReplyFilterPanel/评论字号	commentFontScale replyFontScale 评论字体 评论字号 字体大小 评论大小	reply.fontScale	1.0
 SettingsView/保存搜索记录		search.save	true
 SettingsView/外观模式	themeMode
 SettingsView/弹幕不透明度		dm.opacity	1.0

@@ -317,15 +317,34 @@ private struct NoticeShortcuts: View {
 /// Inside a `List` (see `inListRows`) the row cell carries an invisible link, so no chevron is
 /// drawn and the label keeps the full width; elsewhere it is an ordinary plain-style link.
 struct PlainRowLink<Destination: View, Label: View>: View {
-  @ViewBuilder let destination: () -> Destination
-  @ViewBuilder let label: () -> Label
+  private let onPress: (@MainActor () -> Void)?
+  private let destination: () -> Destination
+  private let label: () -> Label
   @Environment(\.inListRows) private var inList
+  init(@ViewBuilder destination: @escaping () -> Destination, @ViewBuilder label: @escaping () -> Label) {
+    self.onPress = nil
+    self.destination = destination
+    self.label = label
+  }
+  init(
+    onPress: @escaping @MainActor () -> Void,
+    @ViewBuilder destination: @escaping () -> Destination,
+    @ViewBuilder label: @escaping () -> Label
+  ) {
+    self.onPress = onPress
+    self.destination = destination
+    self.label = label
+  }
   var body: some View {
     if inList {
       ZStack {
         NavigationLink { DeferredPage { DeferredPage(destination) } } label: { EmptyView() }.opacity(0)
         label()
       }
+    } else if let onPress {
+      CardZoomLink { DeferredPage(destination) } label: { label() }
+        .buttonStyle(PressPrefetchStyle(pressed: onPress))
+        .contentShape(.hoverEffect, .rect(cornerRadius: 12)).hoverEffect(.highlight)
     } else {
       // Cards in grids and feeds: highlight under an iPad / Duo trackpad pointer, and the page
       // grows out of the card (CardZoom).

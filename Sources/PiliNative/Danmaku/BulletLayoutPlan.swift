@@ -76,6 +76,40 @@ struct BulletLayoutPlan: Sendable {
     effectIndex.window(now: time, ahead: ahead, limit: limit, start: { special[$0].time },
       end: { special[$0].time + (special[$0].special?.duration ?? 0) })
   }
+  /// Indices of regular placements whose `bullet.time` lies within `[lower, upper]`.
+  func regularRange(from lower: Double, through upper: Double, limit: Int = 128) -> [Int] {
+    guard !rows.isEmpty, lower.isFinite, upper.isFinite, upper >= lower, limit > 0 else { return [] }
+    var lo = 0, hi = rows.count
+    while lo < hi {
+      let m = lo + (hi - lo) / 2
+      if rows[m].bullet.time < lower { lo = m + 1 } else { hi = m }
+    }
+    var out = [Int]()
+    out.reserveCapacity(min(limit, 32))
+    var i = lo
+    while i < rows.count, rows[i].bullet.time <= upper {
+      out.append(i)
+      i += 1
+    }
+    return out.count > limit ? Array(out.suffix(limit)) : out
+  }
+  /// Indices of special bullets whose `time` lies within `[lower, upper]`.
+  func effectsRange(from lower: Double, through upper: Double, limit: Int = 32) -> [Int] {
+    guard !special.isEmpty, lower.isFinite, upper.isFinite, upper >= lower, limit > 0 else { return [] }
+    var lo = 0, hi = special.count
+    while lo < hi {
+      let m = lo + (hi - lo) / 2
+      if special[m].time < lower { lo = m + 1 } else { hi = m }
+    }
+    var out = [Int]()
+    out.reserveCapacity(min(limit, 16))
+    var i = lo
+    while i < special.count, special[i].time <= upper {
+      out.append(i)
+      i += 1
+    }
+    return out.count > limit ? Array(out.suffix(limit)) : out
+  }
   static func prepare(
     _ items: [Bullet], style: DanmakuStyle, keywords: String, own: String?,
     cloud: CloudBulletMatcher, size: CGSize, area: Double, point: Double,

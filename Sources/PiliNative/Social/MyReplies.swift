@@ -197,7 +197,7 @@ struct MyReplies: View {
         if let bytes = r.archivedProto, let wire = try? ReplyGateway.archived(bytes) {
           let reply = Reply(wire)
           if wire.hasMember || wire.hasMemberV2 { ReplyAuthorLabel(member: reply.member) }
-          ReplyRichText(content: reply.content, maxLines: 4)
+          ReplyRichText(content: reply.content, maxLines: 4, useCommentScale: true)
           if let items = reply.content.pictures, !items.isEmpty { ReplyPictures(items: items) }
         } else {
           Text(r.body).lineLimit(4)

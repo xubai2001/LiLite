@@ -119,6 +119,9 @@ struct PlaybackPanels<Surface: View, Info: View, Replies: View>: View {
   /// Related videos, shown as the first right-hand tab in the side layout (the original's
   /// 相关视频 tab); everywhere else they stay at the end of the intro.
   var related: AnyView? = nil
+  /// Pre-known video dimensions (from feed metadata, /view detail, or prefetch cache) so portrait
+  /// videos open in their vertical aspect ratio immediately during loading instead of jumping from 16:9.
+  var initialPictureSize: CGSize = .zero
   @ViewBuilder let surface: () -> Surface
   @ViewBuilder let info: () -> Info
   @ViewBuilder let replies: () -> Replies
@@ -267,7 +270,7 @@ struct PlaybackPanels<Surface: View, Info: View, Replies: View>: View {
     // No 选集 tab or column: the intro already has the 合集 / 分P entry, and a 选集 tab beside
     // 评论 offered the same list a second time.
     p.list = nil
-    let picture = playback.pictureSize
+    let picture = playback.pictureSize != .zero ? playback.pictureSize : initialPictureSize
     let portraitVideo = picture.width > 0 && picture.height > picture.width
     let vertical = enlarge && portraitVideo
     let ratio: CGFloat = vertical ? (side ? 9.0 / 16 : 1) : 16.0 / 9

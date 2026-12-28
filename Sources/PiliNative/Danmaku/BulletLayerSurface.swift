@@ -9,10 +9,13 @@ struct BulletScene {
   /// Everything but the bullets themselves that shaped the plan (size, area, filters). Scenes that
   /// share it differ only by bullets added or recalled, so the surface keeps what is on screen.
   var rules = 0
+  var area: Double = 0.5
 }
 
-/// Core Animation moves glyphs on the item's actual timebase, including waits, seeks and rate changes.
-/// The main thread only admits/releases rows near the playhead; no display-link or per-frame text drawing.
+/// Core Animation moves glyphs on a strictly monotonic local stage clock that is completely
+/// decoupled from the video player's clock. Video stalls, buffering, seeks, and A/V sync wobble
+/// never pull back or twitch already-visible bullets: during stalls or seeks no new bullets spawn,
+/// while bullets already on screen finish gliding out smoothly at full frame rate.
 struct BulletLayerSurface: UIViewRepresentable {
   let scene: BulletScene?
   let player: (any PlaybackEngine)?
@@ -23,27 +26,102 @@ struct BulletLayerSurface: UIViewRepresentable {
   static func dismantleUIView(_ view: Surface, coordinator: ()) { view.close() }
 
   final class Surface: UIView {
-    private enum Row: Hashable, Sendable { case regular(Int), special(Int) }
-    private struct Shift: Equatable { let sample: Double, resume: Double? }
-    private struct Node { let layer: CALayer, raster: BulletRasterCache.Raster; var shift: Shift? }
-    private var scene: BulletScene?, nodes = [Row: Node](), wanted = Set<Row>(), failed = Set<Row>()
+    private struct BulletFingerprint: Hashable, Sendable {
+      let entryID: Int64?
+      let timeBits: UInt64
+      let mode: Int
+      let rgb: Int
+      let text: String
+      let sender: String?
+      init(_ b: Bullet) {
+        entryID = b.entryID
+        timeBits = b.time.bitPattern
+        mode = b.mode
+        rgb = b.rgb
+        text = b.text
+        sender = b.sender
+      }
+    }
+
+    private struct SpawnRequest: Sendable {
+      let fingerprint: BulletFingerprint
+      let bullet: Bullet
+      let isSpecial: Bool
+      let mode: Int
+      let plannedLane: Int
+      let width: CGFloat
+      let duration: Double
+      let mine: Bool
+      let zOrder: CGFloat
+      let videoDelta: Double
+      let admittedStageTime: Double
+      let rasterStyle: BulletRasterCache.Style
+    }
+
+    private struct Flight {
+      let id: UUID
+      let fingerprint: BulletFingerprint
+      let bullet: Bullet
+      let isSpecial: Bool
+      let mode: Int
+      let lane: Int
+      let width: CGFloat
+      let duration: Double
+      let point: CGFloat
+      let step: CGFloat
+      let mine: Bool
+      let layer: CALayer
+      let raster: BulletRasterCache.Raster
+      var launchStageTime: Double
+      var endStageTime: Double
+      var heldElapsed: Double?
+    }
+
+    private var scene: BulletScene?
     private weak var player: (any PlaybackEngine)?
     private weak var inspector: BulletInspector?
-    private var sync: CALayer?
-    private var timer: Any?
+    private weak var boundItem: AnyObject?
+
+    /// Plain CALayer driven exclusively by a monotonic local wall-clock timebase (never
+    /// AVSynchronizedLayer and never re-anchored to player.currentTime()).
+    private var stage: CALayer?
+    private var stageSpeed: Float = 0
+    private var stageOffset: CFTimeInterval = 1.0
+    private var stageAnchor: CFTimeInterval = CACurrentMediaTime()
+    private var lastActiveRate: Float = 1.0
+
+    private var flights: [Flight] = []
+    private var emitted: [BulletFingerprint: Double] = [:]
+    private var failed = Set<BulletFingerprint>()
+    private var pendingQueue: [SpawnRequest] = []
+    private var pendingSet = Set<BulletFingerprint>()
+
+    private var cursorVideoTime: Double?
+    private var spawnFloorVideoTime: Double = 0
+    private var needsResync = true
+    private var sceneUpdatedForLiveOrPost = false
+
+    private var tickTimer: Timer?
     private var itemWatch: AnyCancellable?
     private var stateWatch: AnyCancellable?
-    private weak var boundItem: AnyObject?
-    private var jump: NSObjectProtocol?, picks: AnyCancellable?
-    private var worker: Task<Void, Never>?, ticket = UUID(), lastSize = CGSize.zero, fps = 0
-    private var shifts = [Row: Shift](), lastNow = -Double.infinity
-    /// Layers a new plan placed differently, left to finish their flight.
-    private var orphans = [(layer: CALayer, until: Double)]()
+    private var seekWatch: AnyCancellable?
+    private var picksWatch: AnyCancellable?
+    private var jumpObserver: NSObjectProtocol?
+
+    private var worker: Task<Void, Never>?
+    private var ticket = UUID()
+    private var lastSize = CGSize.zero
+    private var fps = 0
+
     override init(frame: CGRect) {
       super.init(frame: frame)
-      isOpaque = false; backgroundColor = .clear; clipsToBounds = true; isUserInteractionEnabled = false
+      isOpaque = false
+      backgroundColor = .clear
+      clipsToBounds = true
+      isUserInteractionEnabled = false
     }
     required init?(coder: NSCoder) { nil }
+
     func configure(_ next: BulletScene?, _ source: (any PlaybackEngine)?, _ picker: BulletInspector?, _ frequency: Int) {
       if player !== source {
         close()
@@ -59,112 +137,220 @@ struct BulletLayerSurface: UIViewRepresentable {
         if let old = scene, let next, fps == frequency, old.rules == next.rules, old.style == next.style,
           old.point == next.point, old.scale == next.scale
         {
-          carry(from: old, to: next)
+          // Same geometry & style (next 6-minute segment, posted/recalled comment, or live chat batch):
+          // keep every bullet currently in flight completely untouched.
+          removeRecalledOwnFlights(in: next.plan)
+          sceneUpdatedForLiveOrPost = true
         } else {
-          clearRows()
+          clearFlights()
+          needsResync = true
         }
-        scene = next; fps = frequency
+        scene = next
+        fps = frequency
       }
       if inspector !== picker {
         inspector = picker
-        picks = picker?.$pick.dropFirst().sink { [weak self] _ in
-          // The published value precedes the inspector's pauseClock didSet.
-          Task { @MainActor in self?.refresh() }
+        picksWatch = picker?.$pick.dropFirst().sink { [weak self] _ in
+          Task { @MainActor in self?.syncHeldFlight() }
         }
       }
+      bindInspector()
       attachItem()
-      if changed { refresh() }
+      if changed { tick() }
     }
-    override func didMoveToWindow() { super.didMoveToWindow(); attachItem() }
+
+    override func didMoveToWindow() {
+      super.didMoveToWindow()
+      attachItem()
+    }
+
     override func layoutSubviews() {
       super.layoutSubviews()
       guard lastSize != bounds.size else { return }
       lastSize = bounds.size
-      CATransaction.begin(); CATransaction.setDisableActions(true); sync?.frame = bounds; CATransaction.commit()
-      clearRows(); refresh()
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      stage?.frame = bounds
+      CATransaction.commit()
+      clearFlights()
+      needsResync = true
+      tick()
     }
+
+    // MARK: - Monotonic Stage Clock
+
+    private func stageNow() -> CFTimeInterval {
+      guard stageSpeed > 0 else { return stageOffset }
+      return stageOffset + (CACurrentMediaTime() - stageAnchor) * Double(stageSpeed)
+    }
+
+    private func setStageSpeed(_ newSpeed: Float) {
+      let clamped: Float = (newSpeed.isFinite && newSpeed > 0) ? min(10, newSpeed) : 0
+      guard let stage else {
+        stageSpeed = clamped
+        return
+      }
+      guard abs(clamped - stageSpeed) > 0.001 || stage.beginTime == 0 else { return }
+      let current = stageNow()
+      let wall = CACurrentMediaTime()
+      stageOffset = current
+      stageAnchor = wall
+      stageSpeed = clamped
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      stage.speed = clamped
+      stage.timeOffset = current
+      stage.beginTime = wall
+      CATransaction.commit()
+    }
+
+    private func syncStageSpeed() {
+      guard let player else {
+        setStageSpeed(0)
+        return
+      }
+      switch player.timeControlStatus {
+      case .paused:
+        // Explicit pause (or ended): cleanly freeze bullets in place with zero jump.
+        setStageSpeed(0)
+      case .playing:
+        let rate = player.rate > 0 ? player.rate : player.defaultRate
+        lastActiveRate = (rate.isFinite && rate > 0) ? min(10, max(0.25, rate)) : 1.0
+        setStageSpeed(lastActiveRate)
+      case .waitingToPlayAtSpecifiedRate:
+        // Video is stalling, buffering, or seeking: keep existing bullets gliding smoothly
+        // at their current velocity so they finish naturally without ever twitching.
+        let fallback = player.defaultRate
+        if lastActiveRate <= 0 {
+          lastActiveRate = (fallback.isFinite && fallback > 0) ? min(10, max(0.25, fallback)) : 1.0
+        }
+        setStageSpeed(lastActiveRate)
+      @unknown default:
+        setStageSpeed(lastActiveRate)
+      }
+    }
+
+    // MARK: - Lifecycle
+
     private func attachItem() {
       let item = window == nil || scene == nil ? nil : player?.playbackItem
       guard boundItem !== item else { return }
       detachItem()
       guard let item, let player else { return }
-      let timing: CALayer = (item as? AVPlayerItem).map { AVSynchronizedLayer(playerItem: $0) } ?? CALayer()
       boundItem = item
-      timing.frame = bounds; layer.addSublayer(timing); sync = timing
-      if player.engineKind == .mpv { stateWatch = player.statePublisher.sink { [weak self] _ in self?.syncClock() } }
-      syncClock()
-      timer = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 4), queue: .main) { [weak self] _ in
-        MainActor.assumeIsolated { self?.refresh() }
-      }
-      jump = NotificationCenter.default.addObserver(forName: player.engineKind == .mpv ? .piliEngineTimeJumped : .AVPlayerItemTimeJumped, object: item, queue: .main) {
-        [weak self] _ in MainActor.assumeIsolated { self?.lastNow = -.infinity; self?.refresh() }
-      }
-      refresh()
-    }
-    private func clearRows() {
-      ticket = UUID(); worker?.cancel(); worker = nil
-      nodes.values.forEach { $0.layer.removeFromSuperlayer() }
-      nodes.removeAll(); wanted.removeAll(); failed.removeAll(); shifts.removeAll()
-      dropOrphans(before: .infinity)
-    }
-    private func dropOrphans(before time: Double) {
-      guard !orphans.isEmpty else { return }
-      CATransaction.begin(); CATransaction.setDisableActions(true)
-      orphans.removeAll { orphan in
-        guard orphan.until <= time else { return false }
-        orphan.layer.removeFromSuperlayer(); return true
-      }
+      let host = CALayer()
+      host.frame = bounds
+      let wall = CACurrentMediaTime()
+      stageOffset = 1.0
+      stageAnchor = wall
+      stageSpeed = 0
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      host.speed = 0
+      host.timeOffset = stageOffset
+      host.beginTime = wall
+      layer.addSublayer(host)
       CATransaction.commit()
-    }
-    /// A new plan for the same picture (the next 6-minute segment, a posted or recalled comment)
-    /// keeps the layers of bullets it places the same way, instead of blanking every bullet on
-    /// screen and drawing them again.
-    private func carry(from old: BulletScene, to next: BulletScene) {
-      ticket = UUID(); worker?.cancel(); worker = nil
-      var moved = [Row: Node]()
-      let now = player?.currentTime().seconds ?? 0
-      CATransaction.begin(); CATransaction.setDisableActions(true)
-      for (key, node) in nodes {
-        guard let target = Self.match(key, from: old.plan, in: next.plan) else {
-          // Placed elsewhere now: a bullet in flight finishes on its old lane rather than vanish
-          // (its new placement is not admitted mid-flight); one yet to start takes the new one.
-          let start: Double, end: Double
-          switch key {
-          case .regular(let i): start = old.plan.rows[i].bullet.time; end = start + old.plan.rows[i].duration
-          case .special(let i):
-            start = old.plan.special[i].time; end = start + (old.plan.special[i].special?.duration ?? 0)
+      stage = host
+      needsResync = true
+      cursorVideoTime = nil
+      emitted.removeAll()
+      failed.removeAll()
+
+      stateWatch = player.statePublisher.sink { [weak self] _ in
+        Task { @MainActor in self?.tick() }
+      }
+      seekWatch = PictureSession.shared(player).seekChanged.sink { [weak self] _ in
+        Task { @MainActor in
+          guard let self else { return }
+          if let player = self.player, PictureSession.shared(player).target(for: player.playbackItem) != nil {
+            self.needsResync = true
           }
-          if now.isFinite, start < now - 0.35, end > now { orphans.append((node.layer, end)) }
-          else { node.layer.removeFromSuperlayer() }
-          continue
+          self.tick()
         }
-        switch target {
-        case .regular(let i): node.layer.zPosition = CGFloat(i + 1)
-        case .special(let i): node.layer.zPosition = CGFloat(i) - CGFloat(next.plan.special.count)
+      }
+      jumpObserver = NotificationCenter.default.addObserver(
+        forName: player.engineKind == .mpv ? .piliEngineTimeJumped : .AVPlayerItemTimeJumped,
+        object: item, queue: .main
+      ) { [weak self] _ in
+        MainActor.assumeIsolated {
+          // Only mark spawner for resync on time jump; never yank or destroy already-gliding bullets.
+          self?.needsResync = true
+          self?.tick()
         }
-        moved[target] = node
+      }
+      let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+        MainActor.assumeIsolated { self?.tick() }
+      }
+      tickTimer = timer
+      RunLoop.main.add(timer, forMode: .common)
+      bindInspector()
+      tick()
+    }
+
+    private func clearFlights() {
+      ticket = UUID()
+      worker?.cancel()
+      worker = nil
+      pendingQueue.removeAll()
+      pendingSet.removeAll()
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      for flight in flights { flight.layer.removeFromSuperlayer() }
+      CATransaction.commit()
+      flights.removeAll()
+      emitted.removeAll()
+      failed.removeAll()
+      cursorVideoTime = nil
+    }
+
+    private func detachItem() {
+      tickTimer?.invalidate()
+      tickTimer = nil
+      if let jumpObserver { NotificationCenter.default.removeObserver(jumpObserver) }
+      jumpObserver = nil
+      stateWatch = nil
+      seekWatch = nil
+      clearFlights()
+      stage?.removeFromSuperlayer()
+      stage = nil
+      boundItem = nil
+      stageSpeed = 0
+    }
+
+    func close() {
+      detachItem()
+      itemWatch = nil
+      picksWatch = nil
+      inspector = nil
+      scene = nil
+      player = nil
+    }
+
+    private func removeRecalledOwnFlights(in nextPlan: BulletLayoutPlan) {
+      let ownFlights = flights.filter(\.mine)
+      guard !ownFlights.isEmpty else { return }
+      var removeIDs = Set<UUID>()
+      for flight in ownFlights {
+        let present: Bool
+        if flight.isSpecial {
+          present = Self.locate(flight.bullet, in: nextPlan.special, { $0 }) != nil
+        } else {
+          present = Self.locate(flight.bullet, in: nextPlan.rows, { $0.bullet }) != nil
+        }
+        if !present { removeIDs.insert(flight.id) }
+      }
+      guard !removeIDs.isEmpty else { return }
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      flights.removeAll { flight in
+        guard removeIDs.contains(flight.id) else { return false }
+        flight.layer.removeFromSuperlayer()
+        return true
       }
       CATransaction.commit()
-      nodes = moved
-      wanted = Set(wanted.compactMap { Self.match($0, from: old.plan, in: next.plan) })
-      failed.removeAll(); shifts.removeAll()
     }
-    private static func match(_ key: Row, from old: BulletLayoutPlan, in next: BulletLayoutPlan) -> Row? {
-      switch key {
-      case .regular(let i):
-        guard old.rows.indices.contains(i) else { return nil }
-        let p = old.rows[i]
-        guard let j = locate(p.bullet, in: next.rows, { $0.bullet }) else { return nil }
-        let q = next.rows[j]
-        guard q.mode == p.mode, q.lane == p.lane, q.width == p.width, q.duration == p.duration,
-          q.repeats == p.repeats, q.mine == p.mine
-        else { return nil }
-        return .regular(j)
-      case .special(let i):
-        guard old.special.indices.contains(i) else { return nil }
-        return locate(old.special[i], in: next.special, { $0 }).map(Row.special)
-      }
-    }
+
     private static func locate<T>(_ target: Bullet, in entries: [T], _ bullet: (T) -> Bullet) -> Int? {
       var lo = 0, hi = entries.count
       while lo < hi {
@@ -177,186 +363,332 @@ struct BulletLayerSurface: UIViewRepresentable {
       }
       return nil
     }
-    /// Past the cap, rows already on screen keep their place and new ones wait (or are skipped once
-    /// they would only pop in mid-flight). Picking the newest rows on every tick instead dropped
-    /// older bullets mid-screen and brought them back as shorter ones ended: dense episodes flickered.
-    private func admit(_ candidates: [Row], cap: Int, now: Double, fresh: Bool, start: (Row) -> Double) -> [Row] {
-      guard candidates.count > cap else { return candidates }
-      if fresh {
-        let active = candidates.filter { start($0) <= now }
-        let shown = Array(active.suffix(cap))
-        return shown + candidates.filter { start($0) > now }.prefix(cap - shown.count)
+
+    // MARK: - Tick, Reap & Decoupled Spawning
+
+    private func reapExpiredFlights(at now: Double) {
+      guard !flights.isEmpty else { return }
+      var expired = false
+      for flight in flights where flight.heldElapsed == nil && now >= flight.endStageTime + 0.05 {
+        expired = true
+        break
       }
-      var kept = candidates.filter { wanted.contains($0) }
-      for row in candidates where kept.count < cap && !wanted.contains(row) && start(row) >= now - 0.35 {
-        kept.append(row)
-      }
-      return kept
-    }
-    private func detachItem() {
-      if let timer { player?.removeTimeObserver(timer) }; timer = nil
-      if let jump { NotificationCenter.default.removeObserver(jump) }; jump = nil
-      clearRows(); sync?.removeFromSuperlayer(); sync = nil; boundItem = nil; stateWatch = nil
-    }
-    func close() {
-      detachItem(); itemWatch = nil; picks = nil; inspector = nil; scene = nil; player = nil
-    }
-    /// mpv's position arrives in steps and is extrapolated in between, so it wobbles by tens of
-    /// milliseconds. Re-anchoring the bullets' timebase to it on every tick (four times a second,
-    /// and on every state change) moved every bullet on screen by that wobble: dense episodes
-    /// shook and flickered. The timebase now runs on its own and is re-anchored only when the
-    /// speed changes (play, pause, rate) or it has really drifted from the picture.
-    private func syncClock() {
-      guard let player, player.engineKind == .mpv, let sync else { return }
-      let speed: Float = player.timeControlStatus == .playing ? player.rate : 0
-      let target = player.currentTime().seconds
-      guard target.isFinite else { return }
-      if sync.speed == speed, sync.beginTime != 0 {
-        let shown = sync.convertTime(CACurrentMediaTime(), from: nil)
-        if abs(shown - target) < Self.clockTolerance { return }
-      }
+      guard expired else { return }
       CATransaction.begin()
       CATransaction.setDisableActions(true)
-      sync.speed = speed
-      sync.timeOffset = target
-      sync.beginTime = CACurrentMediaTime()
+      flights.removeAll { flight in
+        guard flight.heldElapsed == nil && now >= flight.endStageTime + 0.05 else { return false }
+        flight.layer.removeFromSuperlayer()
+        return true
+      }
       CATransaction.commit()
     }
-    /// How far the bullets may run from the player's clock before they are pulled back to it.
-    private static let clockTolerance = 0.15
-    /// A step back smaller than this is the clock's wobble, not a seek (seeks also post a jump).
-    private static let backwardJump = 0.5
-    private func refresh() {
-      guard let scene, let item = boundItem, item === player?.playbackItem, bounds.width > 0 else { return }
-      syncClock()
-      let now = player?.currentTime().seconds ?? 0
-      guard now.isFinite else { return }
+
+    private func tick() {
+      syncStageSpeed()
+      let nowStage = stageNow()
+      reapExpiredFlights(at: nowStage)
+
+      guard let scene, let player, let item = boundItem, item === player.playbackItem,
+        bounds.width > 0, bounds.height > 0
+      else { return }
+
+      let isSeeking = PictureSession.shared(player).target(for: item) != nil
+      let isPlaying = player.timeControlStatus == .playing && player.playbackReady && player.rate > 0
+      let videoNow = player.currentTime().seconds
+
+      // Never spawn new bullets while paused, buffering, stalling, or seeking.
+      // Existing flights continue moving on their independent monotonic stage clock.
+      guard isPlaying, !isSeeking, videoNow.isFinite, videoNow >= 0 else {
+        if isSeeking { needsResync = true }
+        return
+      }
+
+      let liveUpdate = sceneUpdatedForLiveOrPost
+      sceneUpdatedForLiveOrPost = false
+
+      let scanLower: Double
+      let scanUpper: Double = videoNow
+      if needsResync || cursorVideoTime == nil {
+        needsResync = false
+        emitted.removeAll()
+        failed.removeAll()
+        spawnFloorVideoTime = max(0, videoNow - 0.35)
+        scanLower = spawnFloorVideoTime
+        cursorVideoTime = videoNow
+      } else if let prev = cursorVideoTime {
+        if videoNow < prev - 0.5 || videoNow > prev + 2.0 {
+          // Unannounced seek / chapter skip: leave existing flights to finish cleanly,
+          // and begin spawning new bullets from the new video timestamp.
+          emitted.removeAll()
+          failed.removeAll()
+          spawnFloorVideoTime = max(0, videoNow - 0.25)
+          scanLower = spawnFloorVideoTime
+          cursorVideoTime = videoNow
+        } else if videoNow <= prev + 0.001 {
+          // Video clock did not advance (micro-stall or slight A/V sync backward wobble).
+          // Do not spawn new VOD bullets; only admit freshly arrived live/own bullets if scene updated.
+          guard liveUpdate else { return }
+          scanLower = max(spawnFloorVideoTime, videoNow - 1.5)
+        } else {
+          // Healthy forward playback: also look slightly behind cursor (bounded by spawnFloorVideoTime)
+          // so newly posted own bullets and live-stream messages are never missed while `emitted`
+          // guarantees zero duplicates.
+          scanLower = max(spawnFloorVideoTime, min(prev, videoNow - 1.2))
+          cursorVideoTime = videoNow
+        }
+      } else {
+        return
+      }
+
+      enqueueNewBullets(scene: scene, from: scanLower, through: scanUpper, videoNow: videoNow, stageTime: nowStage)
+    }
+
+    private func enqueueNewBullets(
+      scene: BulletScene, from lower: Double, through upper: Double,
+      videoNow: Double, stageTime: Double
+    ) {
       let plan = scene.plan
-      // A jump (seek, scrub, a skipped intro) or an empty screen fills from the newest rows.
-      let jumped = now < lastNow - Self.backwardJump || now > lastNow + 2
-      lastNow = now
-      dropOrphans(before: jumped ? .infinity : now)
-      let fresh = jumped || (wanted.isEmpty && orphans.isEmpty)
-      let rows = admit(plan.regular(at: now, ahead: 1, limit: 512).map(Row.regular), cap: 96, now: now,
-        fresh: fresh) { if case .regular(let i) = $0 { plan.rows[i].bullet.time } else { 0 } }
-      let fx = admit(plan.effects(at: now, ahead: 1, limit: 128).map(Row.special), cap: 24, now: now,
-        fresh: fresh) { if case .special(let i) = $0 { plan.special[i].time } else { 0 } }
-      var order = rows + fx
-      var nextShifts = [Row: Shift]()
-      if let inspector {
-        for entry in inspector.pauseClock.entries where entry.position(at: now) < entry.until {
-          let pick = entry.key
-          let key: Row?
-          if pick.bullet.special != nil {
-            key = BulletOverlay.row(pick, in: plan.special, bullet: { $0 }).map(Row.special)
-          } else {
-            key = BulletOverlay.row(pick, in: plan.rows, bullet: { $0.bullet }).map(Row.regular)
-          }
-          if let key {
-            nextShifts[key] = Shift(sample: entry.sample, resume: entry.resume)
-            if !order.contains(key) { order.append(key) }
-          }
+      let activeRegular = flights.filter { !$0.isSpecial }.count + pendingQueue.filter { !$0.isSpecial }.count
+      let activeSpecial = flights.filter(\.isSpecial).count + pendingQueue.filter(\.isSpecial).count
+      let regularBudget = max(0, 96 - activeRegular)
+      let specialBudget = max(0, 24 - activeSpecial)
+
+      var added: [SpawnRequest] = []
+      if regularBudget > 0 {
+        let indices = plan.regularRange(from: lower, through: upper, limit: 128)
+        var taken = 0
+        for i in indices {
+          if taken >= regularBudget { break }
+          let p = plan.rows[i]
+          let fp = BulletFingerprint(p.bullet)
+          guard emitted[fp] == nil, !failed.contains(fp), !pendingSet.contains(fp) else { continue }
+          emitted[fp] = p.bullet.time
+          pendingSet.insert(fp)
+          let style = BulletRasterCache.style(
+            p.bullet, repeats: p.repeats, point: scene.point, layout: scene.style, scale: scene.scale)
+          added.append(SpawnRequest(
+            fingerprint: fp, bullet: p.bullet, isSpecial: false, mode: p.mode,
+            plannedLane: p.lane, width: p.width, duration: p.duration, mine: p.mine,
+            zOrder: CGFloat(i + 1), videoDelta: min(0.12, max(0, videoNow - p.bullet.time)),
+            admittedStageTime: stageTime, rasterStyle: style))
+          taken += 1
         }
       }
-      shifts = nextShifts
-      wanted = Set(order); failed.formIntersection(wanted)
-      CATransaction.begin(); CATransaction.setDisableActions(true)
-      for (key, node) in nodes {
-        if !wanted.contains(key) { node.layer.removeFromSuperlayer(); nodes[key] = nil }
-        else if node.shift != shifts[key] { animate(key, node: node, scene: scene) }
-      }
-      CATransaction.commit()
-      guard worker == nil else { return }
-      let requests: [(Row, BulletRasterCache.Style)] = order.compactMap { key in
-        guard nodes[key] == nil, !failed.contains(key) else { return nil }
-        let b: Bullet, repeats: Int
-        switch key {
-        case .regular(let i): let p = plan.rows[i]; b = p.bullet; repeats = p.repeats
-        case .special(let i): b = plan.special[i]; repeats = 1
+
+      if specialBudget > 0 {
+        let indices = plan.effectsRange(from: lower, through: upper, limit: 32)
+        var taken = 0
+        for i in indices {
+          if taken >= specialBudget { break }
+          let b = plan.special[i]
+          guard let sp = b.special, sp.duration > 0 else { continue }
+          let fp = BulletFingerprint(b)
+          guard emitted[fp] == nil, !failed.contains(fp), !pendingSet.contains(fp) else { continue }
+          emitted[fp] = b.time
+          pendingSet.insert(fp)
+          let style = BulletRasterCache.style(
+            b, repeats: 1, point: scene.point, layout: scene.style, scale: scene.scale)
+          added.append(SpawnRequest(
+            fingerprint: fp, bullet: b, isSpecial: true, mode: b.mode,
+            plannedLane: 0, width: 0, duration: sp.duration, mine: false,
+            zOrder: CGFloat(i) - CGFloat(plan.special.count),
+            videoDelta: min(0.12, max(0, videoNow - b.time)),
+            admittedStageTime: stageTime, rasterStyle: style))
+          taken += 1
         }
-        return (key, BulletRasterCache.style(b, repeats: repeats, point: scene.point, layout: scene.style, scale: scene.scale))
       }
-      guard !requests.isEmpty else { return }
+
+      // Bound emitted history on long videos without dropping active, pending, or lookback entries.
+      if emitted.count > 2048 {
+        let cutoff = videoNow - 5.0
+        var active = pendingSet
+        for flight in flights { active.insert(flight.fingerprint) }
+        emitted = emitted.filter { $0.value >= cutoff || active.contains($0.key) }
+      }
+
+      guard !added.isEmpty else { return }
+      pendingQueue.append(contentsOf: added)
+      if pendingQueue.count > 96 {
+        let dropCount = pendingQueue.count - 96
+        for dropped in pendingQueue.prefix(dropCount) { pendingSet.remove(dropped.fingerprint) }
+        pendingQueue.removeFirst(dropCount)
+      }
+      startWorkerIfNeeded()
+    }
+
+    private func startWorkerIfNeeded() {
+      guard worker == nil, !pendingQueue.isEmpty else { return }
+      let batch = pendingQueue
+      pendingQueue.removeAll(keepingCapacity: true)
       let token = ticket
-      // One bounded producer; late results cannot install layers into another plan or player.
       worker = Task.detached(priority: .userInitiated) { [weak self] in
-        var batch = [(Row, BulletRasterCache.Raster?)]()
-        for (index, request) in requests.enumerated() {
+        var ready = [(SpawnRequest, BulletRasterCache.Raster?)]()
+        ready.reserveCapacity(6)
+        for (index, request) in batch.enumerated() {
           guard !Task.isCancelled else { return }
-          let image = autoreleasepool { BulletRasterCache.shared.image(request.1) }
-          batch.append((request.0, image))
-          if batch.count == 6 || index + 1 == requests.count {
-            await self?.install(batch, token: token); batch.removeAll(keepingCapacity: true)
+          let image = autoreleasepool { BulletRasterCache.shared.image(request.rasterStyle) }
+          ready.append((request, image))
+          if ready.count == 6 || index + 1 == batch.count {
+            await self?.install(ready, token: token)
+            ready.removeAll(keepingCapacity: true)
           }
         }
-        await self?.finished(token)
+        await self?.workerFinished(token)
       }
     }
-    private func finished(_ token: UUID) {
-      guard ticket == token else { return }; worker = nil; refresh()
+
+    private func workerFinished(_ token: UUID) {
+      guard token == ticket else { return }
+      worker = nil
+      if !pendingQueue.isEmpty { startWorkerIfNeeded() }
     }
-    private func install(_ batch: [(Row, BulletRasterCache.Raster?)], token: UUID) {
-      guard token == ticket, let scene, let sync else { return }
-      CATransaction.begin(); CATransaction.setDisableActions(true)
+
+    // MARK: - Collision-Free Lane Resolution & Mounting
+
+    private func laneAvailable(
+      _ lane: Int, mode: Int, launch: Double, duration: Double, width: CGFloat
+    ) -> Bool {
+      let canvasWidth = max(1, Double(bounds.width))
+      let w = Double(width)
+      let isFixed = mode == 4 || mode == 5
+      for flight in flights where !flight.isSpecial && flight.lane == lane && flight.heldElapsed == nil {
+        if isFixed {
+          if (flight.mode == 4 || flight.mode == 5) && flight.endStageTime > launch + 0.05 {
+            return false
+          }
+        } else if flight.mode == mode {
+          let prevWidth = Double(flight.width)
+          let prevEntered = flight.launchStageTime + flight.duration * (prevWidth / (canvasWidth + prevWidth))
+          if launch < prevEntered + 0.06 { return false }
+          let newReachesFar = launch + duration * (canvasWidth / (canvasWidth + w))
+          if flight.endStageTime > newReachesFar + 0.02 { return false }
+        }
+      }
+      return true
+    }
+
+    private func resolveLane(
+      preferred: Int, mode: Int, launch: Double, duration: Double,
+      width: CGFloat, mine: Bool, scene: BulletScene
+    ) -> Int? {
+      let count = BulletLanes.count(
+        height: Double(bounds.height), area: scene.area,
+        step: Double(scene.point) * scene.style.lineHeight)
+      guard count > 0 else { return nil }
+      let clamped = min(count - 1, max(0, preferred))
+      if laneAvailable(clamped, mode: mode, launch: launch, duration: duration, width: width) {
+        return clamped
+      }
+      let order: [Int] = mode == 4 ? Array((0..<count).reversed()) : Array(0..<count)
+      for candidate in order where candidate != clamped {
+        if laneAvailable(candidate, mode: mode, launch: launch, duration: duration, width: width) {
+          return candidate
+        }
+      }
+      if mine || scene.style.dense { return clamped }
+      return nil
+    }
+
+    private func install(_ batch: [(SpawnRequest, BulletRasterCache.Raster?)], token: UUID) {
+      guard token == ticket, let scene, let stage else { return }
+      let nowStage = stageNow()
+      let step = scene.point * scene.style.lineHeight
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
       defer { CATransaction.commit() }
-      for (key, raster) in batch where wanted.contains(key) && nodes[key] == nil {
-        guard let raster else { failed.insert(key); continue }
+
+      for (request, raster) in batch {
+        pendingSet.remove(request.fingerprint)
+        guard let raster else {
+          failed.insert(request.fingerprint)
+          continue
+        }
+        // Drop stale requests that sat behind a long pause/background gap before raster finished.
+        if nowStage - request.admittedStageTime > 0.75 { continue }
+
+        let launch = max(AVCoreAnimationBeginTimeAtZero, nowStage - request.videoDelta)
+        let resolvedLane: Int
+        if request.isSpecial {
+          resolvedLane = 0
+        } else {
+          guard let lane = resolveLane(
+            preferred: request.plannedLane, mode: request.mode, launch: launch,
+            duration: request.duration, width: request.width, mine: request.mine, scene: scene)
+          else { continue }
+          resolvedLane = lane
+        }
+
         let plane = CALayer(), glyph = CALayer()
-        plane.anchorPoint = .zero; glyph.anchorPoint = .zero
-        glyph.contents = raster.image; glyph.contentsScale = raster.scale
+        plane.anchorPoint = .zero
+        glyph.anchorPoint = .zero
+        glyph.contents = raster.image
+        glyph.contentsScale = raster.scale
         glyph.bounds = CGRect(origin: .zero, size: raster.size)
-        switch key {
-        case .regular(let i):
-          let p = scene.plan.rows[i]
-          plane.bounds.size = CGSize(width: p.width, height: scene.point * 1.3)
-          plane.zPosition = CGFloat(i + 1)
-          if p.mine {
-            plane.borderColor = UIColor.green.cgColor; plane.borderWidth = max(0.5, scene.style.stroke)
+        if request.isSpecial, let sp = request.bullet.special {
+          plane.zPosition = request.zOrder
+          glyph.position = CGPoint(x: -raster.inset, y: -raster.inset)
+          plane.setAffineTransform(
+            CGAffineTransform(rotationAngle: sp.angle * .pi / 180)
+              .scaledBy(x: cos(sp.tilt * .pi / 180), y: 1))
+        } else {
+          plane.bounds.size = CGSize(width: request.width, height: scene.point * 1.3)
+          plane.zPosition = request.zOrder
+          if request.mine {
+            plane.borderColor = UIColor.green.cgColor
+            plane.borderWidth = max(0.5, scene.style.stroke)
             glyph.position.x = 2
           }
-        case .special(let i):
-          let sp = scene.plan.special[i].special!
-          plane.zPosition = CGFloat(i) - CGFloat(scene.plan.special.count)
-          glyph.position = CGPoint(x: -raster.inset, y: -raster.inset)
-          plane.setAffineTransform(CGAffineTransform(rotationAngle: sp.angle * .pi / 180)
-            .scaledBy(x: cos(sp.tilt * .pi / 180), y: 1))
         }
-        plane.addSublayer(glyph); sync.addSublayer(plane)
-        animate(key, node: Node(layer: plane, raster: raster), scene: scene)
+        plane.addSublayer(glyph)
+        stage.addSublayer(plane)
+
+        let flight = Flight(
+          id: UUID(), fingerprint: request.fingerprint, bullet: request.bullet,
+          isSpecial: request.isSpecial, mode: request.mode, lane: resolvedLane,
+          width: request.width, duration: request.duration, point: scene.point,
+          step: step, mine: request.mine, layer: plane, raster: raster,
+          launchStageTime: launch, endStageTime: launch + request.duration, heldElapsed: nil)
+        applyAnimation(to: flight)
+        flights.append(flight)
       }
     }
-    private func animate(_ key: Row, node: Node, scene: BulletScene) {
-      let layer = node.layer, size = bounds.size, shift = shifts[key]
-      var node = node; node.shift = shift; nodes[key] = node
+
+    private func frame(for flight: Flight, elapsed: Double) -> (CGPoint, Float) {
+      let size = bounds.size
+      if flight.isSpecial, let sp = flight.bullet.special {
+        let f = sp.frame(elapsed)
+        return (CGPoint(x: f.x * size.width, y: f.y * size.height), Float(f.opacity))
+      }
+      let origin = BulletTrackFrame.rect(
+        mode: flight.mode, lane: flight.lane, width: flight.width, point: flight.point,
+        step: flight.step, elapsed: elapsed, duration: flight.duration, size: size)?.origin ?? .zero
+      return (origin, 1)
+    }
+
+    private func applyAnimation(to flight: Flight) {
+      let layer = flight.layer
       layer.removeAllAnimations()
-      let start: Double, duration: Double
-      let frame: (Double) -> (CGPoint, Float)
-      var special: SpecialBullet?
-      switch key {
-      case .regular(let i):
-        let p = scene.plan.rows[i]; start = p.bullet.time; duration = p.duration
-        frame = { t in
-          (BulletTrackFrame.rect(mode: p.mode, lane: p.lane, width: p.width, point: scene.point,
-            step: scene.point * scene.style.lineHeight, elapsed: t, duration: p.duration, size: size)?.origin ?? .zero, 1)
-        }
-      case .special(let i):
-        let b = scene.plan.special[i], sp = b.special!
-        special = sp; start = b.time; duration = sp.duration
-        frame = { t in let f = sp.frame(t); return (CGPoint(x: f.x * size.width, y: f.y * size.height), Float(f.opacity)) }
+      if let held = flight.heldElapsed {
+        let pose = frame(for: flight, elapsed: min(flight.duration, max(0, held)))
+        layer.position = pose.0
+        layer.opacity = pose.1
+        return
       }
-      if let shift, shift.resume == nil {
-        let f = frame(min(duration, max(0, shift.sample - start)))
-        layer.position = f.0; layer.opacity = f.1; return
-      }
-      let offset = shift.map { ($0.resume ?? $0.sample) - $0.sample } ?? 0
-      let first = frame(0), last = frame(duration)
-      layer.position = first.0; layer.opacity = 0
+      let duration = flight.duration
+      let first = frame(for: flight, elapsed: 0)
+      let last = frame(for: flight, elapsed: duration)
+      layer.position = first.0
+      layer.opacity = 0
+
       let alpha = CABasicAnimation(keyPath: "opacity")
-      alpha.fromValue = first.1; alpha.toValue = last.1; alpha.duration = duration
+      alpha.fromValue = first.1
+      alpha.toValue = last.1
+      alpha.duration = duration
       var animations: [CAAnimation] = [alpha]
+
       if first.0 != last.0 {
-        if let sp = special {
-          // Sample only the moving part, so a short motion with a long hold keeps its timing.
+        if flight.isSpecial, let sp = flight.bullet.special {
           var times = [0.0]
           if sp.delay > 0 && sp.delay < duration { times.append(sp.delay) }
           let end = min(duration, sp.delay + sp.movement)
@@ -368,23 +700,110 @@ struct BulletLayerSurface: UIViewRepresentable {
           if times.last! < duration { times.append(duration) }
           let motion = CAKeyframeAnimation(keyPath: "position")
           motion.keyTimes = times.map { NSNumber(value: $0 / duration) }
-          motion.values = times.map { NSValue(cgPoint: frame($0).0) }
-          motion.duration = duration; animations.append(motion)
+          motion.values = times.map { NSValue(cgPoint: frame(for: flight, elapsed: $0).0) }
+          motion.duration = duration
+          animations.append(motion)
         } else {
           let motion = CABasicAnimation(keyPath: "position")
-          motion.fromValue = NSValue(cgPoint: first.0); motion.toValue = NSValue(cgPoint: last.0)
-          motion.duration = duration; animations.append(motion)
+          motion.fromValue = NSValue(cgPoint: first.0)
+          motion.toValue = NSValue(cgPoint: last.0)
+          motion.duration = duration
+          animations.append(motion)
         }
       }
+
       let group = CAAnimationGroup()
-      group.animations = animations; group.duration = duration
-      group.beginTime = max(AVCoreAnimationBeginTimeAtZero, start + offset)
-      group.isRemovedOnCompletion = false; group.timingFunction = CAMediaTimingFunction(name: .linear)
+      group.animations = animations
+      group.duration = duration
+      group.beginTime = max(AVCoreAnimationBeginTimeAtZero, flight.launchStageTime)
+      group.isRemovedOnCompletion = false
+      group.timingFunction = CAMediaTimingFunction(name: .linear)
       if fps > 0, let screen = window?.windowScene?.screen {
         let hz = Float(min(fps, screen.maximumFramesPerSecond))
         group.preferredFrameRateRange = .init(minimum: min(30, hz), maximum: hz, preferred: hz)
       }
       layer.add(group, forKey: "bullet")
+    }
+
+    // MARK: - Live Inspector Hit-Testing & Tap-to-Pause
+
+    private func bindInspector() {
+      guard let inspector else { return }
+      if scene == nil {
+        inspector.locate = nil
+        inspector.snapshot = nil
+        return
+      }
+      inspector.playhead = { [weak self] in self?.stageNow() ?? 0 }
+      inspector.snapshot = { [weak self] in self?.visibleBullets() ?? [] }
+      inspector.locate = { [weak self] point in self?.hitTestBullet(at: point) }
+    }
+
+    private func currentRect(for flight: Flight, at now: Double) -> CGRect? {
+      let elapsed = flight.heldElapsed ?? (now - flight.launchStageTime)
+      guard elapsed >= 0, elapsed <= flight.duration else { return nil }
+      if flight.isSpecial, let sp = flight.bullet.special {
+        let f = sp.frame(elapsed)
+        let tilt = cos(sp.tilt * .pi / 180)
+        guard f.opacity > 0.01, abs(tilt) > 0.001 else { return nil }
+        let transform = CGAffineTransform(translationX: f.x * bounds.width, y: f.y * bounds.height)
+          .rotated(by: sp.angle * .pi / 180)
+          .scaledBy(x: tilt, y: 1)
+        let base = CGRect(origin: .zero, size: flight.raster.size)
+        return base.applying(transform)
+      }
+      return BulletTrackFrame.rect(
+        mode: flight.mode, lane: flight.lane, width: flight.width, point: flight.point,
+        step: flight.step, elapsed: elapsed, duration: flight.duration, size: bounds.size)
+    }
+
+    private func visibleBullets() -> [Bullet] {
+      let now = stageNow()
+      let extent = CGRect(origin: .zero, size: bounds.size)
+      var fixed: [Bullet] = [], scrolling: [Bullet] = [], advanced: [Bullet] = []
+      for flight in flights {
+        guard let rect = currentRect(for: flight, at: now), extent.intersects(rect) else { continue }
+        if flight.isSpecial { advanced.append(flight.bullet) }
+        else if flight.mode == 4 || flight.mode == 5 { fixed.append(flight.bullet) }
+        else { scrolling.append(flight.bullet) }
+      }
+      return fixed + scrolling + advanced
+    }
+
+    private func hitTestBullet(at point: CGPoint) -> BulletPick? {
+      let now = stageNow()
+      let extent = CGRect(origin: .zero, size: bounds.size)
+      for (index, flight) in flights.enumerated().reversed() {
+        guard let rect = currentRect(for: flight, at: now), extent.intersects(rect),
+          rect.insetBy(dx: -2, dy: -2).contains(point)
+        else { continue }
+        let elapsed = flight.heldElapsed ?? (now - flight.launchStageTime)
+        return BulletPick(
+          index: index, sample: flight.bullet.time + elapsed, duration: flight.duration,
+          bullet: flight.bullet, rect: rect, text: flight.bullet.special?.text ?? flight.bullet.text)
+      }
+      return nil
+    }
+
+    private func syncHeldFlight() {
+      let now = stageNow()
+      let pickedBullet = inspector?.pick?.bullet
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      defer { CATransaction.commit() }
+      for idx in flights.indices {
+        let shouldHold = pickedBullet.map { $0 == flights[idx].bullet } ?? false
+        if shouldHold && flights[idx].heldElapsed == nil {
+          let elapsed = min(flights[idx].duration, max(0, now - flights[idx].launchStageTime))
+          flights[idx].heldElapsed = elapsed
+          applyAnimation(to: flights[idx])
+        } else if !shouldHold, let held = flights[idx].heldElapsed {
+          flights[idx].heldElapsed = nil
+          flights[idx].launchStageTime = max(AVCoreAnimationBeginTimeAtZero, now - held)
+          flights[idx].endStageTime = flights[idx].launchStageTime + flights[idx].duration
+          applyAnimation(to: flights[idx])
+        }
+      }
     }
   }
 }

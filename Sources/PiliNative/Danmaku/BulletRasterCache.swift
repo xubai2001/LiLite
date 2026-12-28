@@ -5,7 +5,7 @@ import UIKit
 /// The shared, bounded cache also survives the inline/fullscreen handoff.
 final class BulletRasterCache: @unchecked Sendable {
   static let shared = BulletRasterCache()
-  struct Style: Hashable {
+  struct Style: Hashable, Sendable {
     let text: String, prefix: String
     let point: Double, weight: Int, stroke: Double, scale: Double
     let rgb: Int, gradient: Bool, shadow: Bool

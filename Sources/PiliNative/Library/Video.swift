@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 struct Video: Decodable, Identifiable, Hashable {
@@ -36,6 +37,33 @@ struct Video: Decodable, Identifiable, Hashable {
   var ugc_season: VideoCollection? = nil
   var season_id: Int64? = nil
   var staff: [VideoStaff]? = nil
+  struct Dimension: Decodable, Hashable {
+    let width: Int
+    let height: Int
+    var rotate: Int = 0
+    var size: CGSize {
+      guard width > 0, height > 0 else { return .zero }
+      let sideways = abs(rotate % 180) == 90
+      return CGSize(width: sideways ? height : width, height: sideways ? width : height)
+    }
+    var isPortrait: Bool {
+      let s = size
+      return s.width > 0 && s.height > s.width
+    }
+    init(width: Int, height: Int, rotate: Int = 0) {
+      self.width = width
+      self.height = height
+      self.rotate = rotate
+    }
+    enum CodingKeys: String, CodingKey { case width, height, rotate }
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      width = (try? c.decode(Int.self, forKey: .width)) ?? 0
+      height = (try? c.decode(Int.self, forKey: .height)) ?? 0
+      rotate = (try? c.decode(Int.self, forKey: .rotate)) ?? 0
+    }
+  }
+  var dimension: Dimension? = nil
   var aid: Int64? = nil
   var historyKey: String? = nil
   let bvid: String
@@ -49,6 +77,15 @@ struct Video: Decodable, Identifiable, Hashable {
   let pages: [Part]?
   var id: String { bvid }
   var cover: URL? { httpsURL(pic) }
+  func expectedSize(cid: Int64? = nil) -> CGSize {
+    if let cid, let partSize = pages?.first(where: { $0.cid == cid })?.dimension?.size, partSize != .zero {
+      return partSize
+    }
+    if let dim = dimension?.size, dim != .zero { return dim }
+    if let firstPart = pages?.first?.dimension?.size, firstPart != .zero { return firstPart }
+    if recommendGoto == "vertical_av" { return CGSize(width: 9, height: 16) }
+    return .zero
+  }
   struct Owner: Decodable, Hashable {
     var mid: Int64? = nil
     let name: String?
@@ -67,6 +104,7 @@ struct Video: Decodable, Identifiable, Hashable {
     let part: String
     /// The part's opening frame, the fullscreen 选集 card's picture.
     var first_frame: String? = nil
+    var dimension: Dimension? = nil
     var id: Int64 { cid }
   }
 }

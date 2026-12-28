@@ -47,9 +47,26 @@ struct MomentVideo {
       plays = text(stat?["play"])
       danmaku = text(stat?["danmaku"])
       badge = text((card["badge"] as? Map)?["text"])
+      let dim: Video.Dimension? = {
+        if let d = card["dimension"] as? Map,
+          let w = number(d["width"]).flatMap(Int.init(exactly:)),
+          let h = number(d["height"]).flatMap(Int.init(exactly:)), w > 0, h > 0
+        {
+          return Video.Dimension(width: w, height: h, rotate: number(d["rotate"]).flatMap(Int.init(exactly:)) ?? 0)
+        }
+        if let jumpStr = text(card["jump_url"]), let items = URLComponents(string: jumpStr)?.queryItems {
+          let w = items.first(where: { $0.name == "player_width" })?.value.flatMap(Int.init)
+          let h = items.first(where: { $0.name == "player_height" })?.value.flatMap(Int.init)
+          let r = items.first(where: { $0.name == "player_rotate" })?.value.flatMap(Int.init) ?? 0
+          if let w, let h, w > 0, h > 0 { return Video.Dimension(width: w, height: h, rotate: r) }
+        }
+        return nil
+      }()
       self.route = route
       preview = bvid.map {
-        Video.preview(id: $0, title: text(card["title"]) ?? $0, cover: text(card["cover"]) ?? "", author: author)
+        Video.preview(
+          id: $0, title: text(card["title"]) ?? $0, cover: text(card["cover"]) ?? "",
+          author: author, dimension: dim)
       }
       return
     }

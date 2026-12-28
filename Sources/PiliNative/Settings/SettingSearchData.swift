@@ -220,6 +220,7 @@ ReplyFilterPanel/滚动时隐藏发评论按钮
 ReplyFilterPanel/点按预览正文表情
 ReplyFilterPanel/视频详情默认显示评论
 ReplyFilterPanel/评论关键词搜索
+ReplyFilterPanel/评论字号
 ReplyFilterPanel/评论显示
 ReplyFilterPanel/评论过滤
 ReplyFilterPanel/默认排序

@@ -16,12 +16,41 @@ struct ReplyFilterPanel: View {
   @AppStorage("detail.episodeReplies") private var episodeReplies = true
   @AppStorage("reply.edgeDismiss") private var slideDismiss = true
   @AppStorage(ReplyComposerButton.autoHideKey) private var composerAutoHide = true
+  @AppStorage(ReplyTypography.scaleKey) private var fontScale = 1.0
+  @Environment(\.piliTypeface) private var typeface
   @State private var rules = ReplyFilterRules.current()
   @State private var number = ReplyFilterRules.current().threshold.map(String.init) ?? ""
   @State private var issue: String?
   @Environment(\.dismiss) private var dismiss
   var body: some View {
     Form {
+      Section {
+        VStack(alignment: .leading, spacing: 6) {
+          Text("这条视频太精彩了，三连支持一下！").font(Font(typeface.uiFont(.body, scale: ReplyTypography.clamp(fontScale))))
+          Text("楼中楼回复预览：确实做得非常用心。").font(Font(typeface.uiFont(.subheadline, scale: ReplyTypography.clamp(fontScale))))
+            .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .listRowInsets(EdgeInsets(top: 8, leading: 8, bottom: 8, trailing: 8))
+        .animation(.snappy(duration: 0.2), value: fontScale)
+
+        SettingSlider(
+          title: "评论字号", value: $fontScale, range: ReplyTypography.range, step: 0.05,
+          symbol: "textformat.size", color: .indigo
+        ).settingAnchor("ReplyFilterPanel/评论字号")
+
+        if abs(fontScale - 1.0) > 0.001 {
+          Button("恢复默认字号", role: .destructive) {
+            withAnimation(.snappy(duration: 0.2)) { fontScale = 1.0 }
+          }
+        }
+      } header: {
+        Text("评论字号")
+      } footer: {
+        Text("独立调节评论区正文与楼中楼预览的字体大小，并自动遵循全局字体与系统文字大小")
+      }
       Section {
         SettingToggle(title: "评论关键词搜索", symbol: "magnifyingglass", color: .blue, isOn: $wordSearch)
           .settingAnchor("ReplyFilterPanel/评论关键词搜索")

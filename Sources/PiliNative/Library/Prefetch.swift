@@ -70,7 +70,13 @@ enum LaunchWarmup {
     let started: Date
     let task: Task<Video, Error>
   }
+  private struct CachedDimension {
+    let size: CGSize
+    let parts: [Int64: CGSize]
+  }
   private var entries: [String: Entry] = [:]
+  private var dimensions: [String: CachedDimension] = [:]
+  private var dimensionOrder: [String] = []
   /// How long a prefetched answer stands in for a fresh request.
   private let lifetime: TimeInterval = 20
 
@@ -78,15 +84,44 @@ enum LaunchWarmup {
     guard !bvid.isEmpty else { return }
     prune()
     if entries[bvid] != nil { return }
-    entries[bvid] = Entry(started: Date(), task: Task { try await BiliAPI.shared.detail(bvid) })
+    let task = Task { [weak self] () throws -> Video in
+      let video = try await BiliAPI.shared.detail(bvid)
+      self?.record(video)
+      return video
+    }
+    entries[bvid] = Entry(started: Date(), task: task)
+  }
+  func record(_ video: Video) {
+    var parts: [Int64: CGSize] = [:]
+    for part in video.pages ?? [] {
+      if let s = part.dimension?.size, s != .zero { parts[part.cid] = s }
+    }
+    let main = video.expectedSize()
+    guard main != .zero || !parts.isEmpty else { return }
+    if dimensions[video.bvid] == nil {
+      dimensionOrder.append(video.bvid)
+      if dimensionOrder.count > 256 {
+        let oldest = dimensionOrder.removeFirst()
+        dimensions.removeValue(forKey: oldest)
+      }
+    }
+    dimensions[video.bvid] = CachedDimension(size: main, parts: parts)
+  }
+  func cachedSize(bvid: String, cid: Int64? = nil) -> CGSize {
+    guard let cached = dimensions[bvid] else { return .zero }
+    if let cid, let part = cached.parts[cid], part != .zero { return part }
+    return cached.size
   }
   /// The prefetched details when they are fresh (and succeeded), otherwise a new request.
   func detail(_ bvid: String) async throws -> Video {
     prune()
     if let entry = entries.removeValue(forKey: bvid), let video = try? await entry.task.value {
+      record(video)
       return video
     }
-    return try await BiliAPI.shared.detail(bvid)
+    let video = try await BiliAPI.shared.detail(bvid)
+    record(video)
+    return video
   }
   private func prune() {
     let now = Date()

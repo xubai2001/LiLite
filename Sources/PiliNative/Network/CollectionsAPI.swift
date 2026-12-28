@@ -41,13 +41,15 @@ struct AccountProfile: Decodable {
 extension Video {
   static func preview(
     id: String, title: String, cover: String, author: String?, duration: Int? = nil,
-    views: Int? = nil, danmaku: Int? = nil, published: Int64? = nil
+    views: Int? = nil, danmaku: Int? = nil, published: Int64? = nil,
+    dimension: Video.Dimension? = nil
   ) -> Video {
     var v = Video(
       bvid: id, title: title, pic: cover, owner: author.map { Owner(name: $0) },
       stat: views == nil && danmaku == nil ? nil : Stat(view: views, danmaku: danmaku),
       duration: duration, desc: nil, cid: nil, pages: nil)
     v.pubdate = published.flatMap { $0 > 0 ? $0 : nil }
+    v.dimension = dimension
     return v
   }
 }

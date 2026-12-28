@@ -10,6 +10,7 @@ struct LaterMedia: Decodable, Identifiable {
     charging_pay: Charge?, owner: Video.Owner?, rights: Rights?
   var stat: Video.Stat? = nil
   var pubdate: Int64? = nil
+  var dimension: Video.Dimension? = nil
   var resource: Int64? {
     if let aid, aid > 0 { return aid }
     return bvid.flatMap(ArchiveNumber.av)

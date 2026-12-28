@@ -6,11 +6,22 @@ struct MobileFeed: Decodable {
     let video: Video?
     enum K: String, CodingKey {
       case three_point_v2, uri, bvid, title, cover, card_goto, can_play, ad_info, param,
-        player_args, args, rcmd_reason, desc_button, cover_left_text_1, cover_left_text_2, stat
+        player_args, args, rcmd_reason, desc_button, cover_left_text_1, cover_left_text_2, stat,
+        dimension
     }
     struct Player: Decodable { let aid: ServiceID?, cid: ServiceID?, duration: Int? }
     struct Args: Decodable { let up_id: ServiceID?, up_name: String?, tname: String? }
     struct Caption: Decodable { let text: String? }
+    private static func dimensionFromURI(_ uri: String?) -> Video.Dimension? {
+      guard let uri, let items = URLComponents(string: uri)?.queryItems else { return nil }
+      func int(_ name: String) -> Int? {
+        items.first(where: { $0.name == name })?.value.flatMap(Int.init)
+      }
+      if let w = int("player_width"), let h = int("player_height"), w > 0, h > 0 {
+        return Video.Dimension(width: w, height: h, rotate: int("player_rotate") ?? 0)
+      }
+      return nil
+    }
     init(from decoder: Decoder) throws {
       guard let c = try? decoder.container(keyedBy: K.self),
         (try? c.decode(Int.self, forKey: .can_play)) == 1,
@@ -56,8 +67,21 @@ struct MobileFeed: Decodable {
       row.aid = aid ?? ArchiveNumber.av(id)
       row.is_followed = followed ? 1 : 0
       row.tname = args?.tname
+      let decodedDim = (try? c.decode(Video.Dimension.self, forKey: .dimension)).flatMap { $0.size != .zero ? $0 : nil }
+      let uriDim = Self.dimensionFromURI(uri)
+      let isStoryOrVertical = goto == "vertical_av" || reason == "竖屏"
+        || (uri?.lowercased().hasPrefix("bilibili://story/") ?? false)
+      row.dimension = decodedDim ?? uriDim ?? (isStoryOrVertical ? Video.Dimension(width: 9, height: 16) : nil)
       if !followed, reason != "竖屏" { row.recommendationReason = reason }
-      row.recommendLink = dest == nil ? nil : uri
+      let plainSameVideo: Bool = {
+        guard ArchiveNumber.av(id) != nil, let dest else { return false }
+        switch dest {
+        case .archive(let linkAid, nil): return linkAid == row.aid
+        case .video(let linkBV, nil): return linkBV == id
+        default: return false
+        }
+      }()
+      row.recommendLink = (dest == nil || plainSameVideo) ? nil : uri
       row.recommendationOpensVideo = dest?.opensVideoDetail
       row.recommendGoto = goto
       row.recommendResource = param

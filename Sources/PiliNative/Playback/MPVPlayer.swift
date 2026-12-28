@@ -28,7 +28,8 @@ import UIKit
   private var notifications: [NSObjectProtocol] = []
   private var picture: MPVPiPSession?
   private var preferredHardware = "videotoolbox"
-  private var inactive = false
+  private var backgrounded = false
+  private var suspendBgTask: UIBackgroundTaskIdentifier = .invalid
   var backgroundOverride: Bool?
   var audioOnly = false { didSet { updateVideoTrack() } }
   var onUpdate: (() -> Void)?
@@ -79,36 +80,33 @@ import UIKit
   override init() {
     let client = MPVCore()
     core = client
-    renderer = MPVRenderer(core: client, active: UIApplication.shared.applicationState == .active)
+    let inBackground = UIApplication.shared.applicationState == .background
+    renderer = MPVRenderer(core: client, active: !inBackground)
     super.init()
-    inactive = UIApplication.shared.applicationState != .active
+    backgrounded = inBackground
     client.observe { [weak self] value in self?.receive(value) }
     interruptions = PlaybackSessionEvents { [weak self] signal in self?.interruption(signal) }
-    for name in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification, UIApplication.didBecomeActiveNotification] {
+    let observed = [
+      UIApplication.willResignActiveNotification,
+      UIApplication.didEnterBackgroundNotification,
+      UIApplication.willEnterForegroundNotification,
+      UIApplication.didBecomeActiveNotification,
+    ]
+    for name in observed {
       notifications.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
         MainActor.assumeIsolated {
           guard let self else { return }
-          let hasActiveItem = self.currentItem != nil
-          let position = hasActiveItem ? self.currentTime().seconds : 0
-          let host = ProcessInfo.processInfo.systemUptime
-          let rate = hasActiveItem && self.timeControlStatus == .playing ? Double(self.rate) : 0
           if note.name == UIApplication.willResignActiveNotification {
+            // Foreground-inactive (Control Center, Notification Center, screenshot capture, alerts):
+            // OpenGL ES remains permitted while visible on screen. Never tear down GL or disable vid
+            // here, so video never freezes or black-screens when dismissing system overlays.
             self.picture?.willResignActive()
-            self.inactive = true
-            self.renderer.setSuspended(true)
-            if hasActiveItem {
-              self.core.rebindVideo(hardware: self.preferredHardware == "no" ? "no" : "videotoolbox-copy",
-                enabled: !self.audioOnly && self.picture?.keepsVideo == true, position: position, rate: rate, host: host)
-            }
           } else if note.name == UIApplication.didEnterBackgroundNotification {
-            self.picture?.didEnterBackground()
-            if hasActiveItem { self.refreshBackgroundPolicy() }
+            self.enterBackgroundIfNeeded()
+          } else if note.name == UIApplication.willEnterForegroundNotification {
+            self.restoreFromBackgroundIfNeeded()
           } else if note.name == UIApplication.didBecomeActiveNotification {
-            self.inactive = false
-            self.renderer.setSuspended(false)
-            if hasActiveItem {
-              self.core.rebindVideo(hardware: self.preferredHardware, enabled: !self.audioOnly, position: position, rate: rate, host: host)
-            }
+            self.restoreFromBackgroundIfNeeded()
             self.picture?.didBecomeActive()
             PlaybackSleepTimer.shared.check()
             let item = self.backgroundItem
@@ -118,14 +116,65 @@ import UIKit
             if let item, item === self.currentItem, speed > 0, self.rate == 0,
               !ListenQueue.shared.playing, !ListenQueue.shared.loading { self.playImmediately(atRate: speed) }
           }
-          if hasActiveItem { self.updateVideoTrack() }
         }
       })
     }
   }
+  private func endSuspendBackgroundTask() {
+    guard suspendBgTask != .invalid else { return }
+    let id = suspendBgTask
+    suspendBgTask = .invalid
+    UIApplication.shared.endBackgroundTask(id)
+  }
+  private func enterBackgroundIfNeeded() {
+    guard !backgrounded else { return }
+    backgrounded = true
+    picture?.didEnterBackground()
+    endSuspendBackgroundTask()
+    suspendBgTask = UIApplication.shared.beginBackgroundTask(withName: "pili.mpv.suspend") { [weak self] in
+      Task { @MainActor in self?.endSuspendBackgroundTask() }
+    }
+    let hasActiveItem = currentItem != nil
+    let position = hasActiveItem ? currentTime().seconds : 0
+    let host = ProcessInfo.processInfo.systemUptime
+    let rate = hasActiveItem && timeControlStatus == .playing ? Double(self.rate) : 0
+    let done = renderer.setSuspended(true, wait: true)
+    done.notify(queue: .main) { [weak self] in
+      MainActor.assumeIsolated { self?.endSuspendBackgroundTask() }
+    }
+    if hasActiveItem {
+      core.rebindVideo(
+        hardware: preferredHardware == "no" ? "no" : "videotoolbox-copy",
+        enabled: !audioOnly && picture?.keepsVideo == true,
+        position: position, rate: rate, host: host, after: done)
+      refreshBackgroundPolicy()
+    }
+  }
+  private func restoreFromBackgroundIfNeeded() {
+    guard backgrounded else { return }
+    backgrounded = false
+    endSuspendBackgroundTask()
+    let hasActiveItem = currentItem != nil
+    let position = hasActiveItem ? currentTime().seconds : 0
+    let host = ProcessInfo.processInfo.systemUptime
+    let rate = hasActiveItem && timeControlStatus == .playing ? Double(self.rate) : 0
+    let ready = renderer.setSuspended(false)
+    if hasActiveItem {
+      core.rebindVideo(
+        hardware: preferredHardware, enabled: !audioOnly,
+        position: position, rate: rate, host: host, after: ready)
+      updateVideoTrack()
+    }
+  }
   deinit {
     let pip = picture
-    if let pip { Task { @MainActor in pip.invalidate() } }
+    let bg = suspendBgTask
+    if pip != nil || bg != .invalid {
+      Task { @MainActor in
+        pip?.invalidate()
+        if bg != .invalid { UIApplication.shared.endBackgroundTask(bg) }
+      }
+    }
     for token in notifications { NotificationCenter.default.removeObserver(token) }
     let client = core
     // Abort mpv's network I/O immediately BEFORE waiting on GL context teardown so exiting
@@ -173,7 +222,7 @@ import UIKit
     let hysteresis = min(4.0, seconds / 4.0)
     let sync = PresentationMode.current
     let filters = AudioFilterChoice.current(volume)
-    let hwdec: String = inactive && preferredHardware != "no" ? "videotoolbox-copy" : preferredHardware
+    let hwdec: String = backgrounded && preferredHardware != "no" ? "videotoolbox-copy" : preferredHardware
     let maxBytes = max(4 * 1024 * 1024, buffer)
     let backBytes = max(4 * 1024 * 1024, min(buffer, 16 * 1024 * 1024))
     let videoSync: String = sync == .system ? PresentationMode.resample.rawValue : sync.rawValue
@@ -329,7 +378,7 @@ import UIKit
     updateVideoTrack()
   }
   private func updateVideoTrack() {
-    core.set("vid", audioOnly || (inactive && picture?.keepsVideo != true) ? "no" : "auto")
+    core.set("vid", audioOnly || (backgrounded && picture?.keepsVideo != true) ? "no" : "auto")
   }
   func screenshot(to url: URL) async throws {
     let item = currentItem

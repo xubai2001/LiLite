@@ -10,6 +10,9 @@ extension TypefaceChoice {
   static let weights: [Font.Weight] = [
     .ultraLight, .thin, .light, .regular, .medium, .semibold, .bold, .heavy, .black,
   ]
+  static let uiWeights: [UIFont.Weight] = [
+    .ultraLight, .thin, .light, .regular, .medium, .semibold, .bold, .heavy, .black,
+  ]
   func font(_ style: Font.TextStyle, weight explicit: Font.Weight? = nil) -> Font {
     let weight =
       explicit
@@ -37,6 +40,24 @@ extension TypefaceChoice {
     }
     return .system(
       size: UIFont.preferredFont(forTextStyle: ui).pointSize * self.scale, weight: weight)
+  }
+  /// UIFont matching the user's chosen typeface, weight, global scale, and optional extra scale
+  /// (e.g. comment font scaling), while still respecting Dynamic Type.
+  func uiFont(
+    _ ui: UIFont.TextStyle, scale extraScale: Double = 1.0,
+    weight explicit: UIFont.Weight? = nil, compatibleWith traits: UITraitCollection? = nil
+  ) -> UIFont {
+    let combinedScale = self.scale * extraScale
+    let base = UIFont.preferredFont(forTextStyle: ui, compatibleWith: traits)
+    let resolvedWeight = explicit ?? (self.weight == 4 && ui == .headline ? .semibold : Self.uiWeights[min(8, max(0, self.weight - 1))])
+    let points = max(9, base.pointSize * CGFloat(combinedScale))
+    if let selectedName = resolvedName, let custom = UIFont(name: selectedName, size: points) {
+      return custom
+    }
+    if explicit == nil && self.weight == 4 && abs(combinedScale - 1.0) < 0.001 {
+      return base
+    }
+    return UIFont.systemFont(ofSize: points, weight: resolvedWeight)
   }
   /// The chosen font's PostScript name, when one is chosen and installed.
   private var resolvedName: String? {
@@ -68,6 +89,20 @@ extension TypefaceChoice {
     return .system(size: points, weight: weight)
   }
 }
+
+/// Independent comment font size scale stored in UserDefaults (`reply.fontScale`).
+enum ReplyTypography {
+  static let scaleKey = "reply.fontScale"
+  static let range: ClosedRange<Double> = 0.75...1.6
+  static func clamp(_ value: Double) -> Double {
+    value.isFinite ? min(range.upperBound, max(range.lowerBound, value)) : 1.0
+  }
+  static func current(_ defaults: UserDefaults = .standard) -> Double {
+    let raw = defaults.object(forKey: scaleKey) as? Double ?? 1.0
+    return clamp(raw)
+  }
+}
+
 private struct TypefaceKey: EnvironmentKey { static let defaultValue = TypefaceChoice.standard }
 extension EnvironmentValues {
   var piliTypeface: TypefaceChoice {

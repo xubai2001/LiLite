@@ -115,7 +115,7 @@ enum CloudEntry: Identifiable {
         PlainRowLink {
           if case .video(let b, _) = route {
             DetailView(
-              initial: .preview(id: b, title: m.name, cover: m.pic ?? "", author: m.owner?.name),
+              initial: .preview(id: b, title: m.name, cover: m.pic ?? "", author: m.owner?.name, dimension: m.dimension),
               libraryPoint: libraryPoint)
           } else {
             LinkDestination(item: route)

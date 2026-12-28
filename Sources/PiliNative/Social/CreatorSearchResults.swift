@@ -14,6 +14,11 @@ struct SpaceArchiveHit: Identifiable {
       desc: nil, cid: arc.firstCid > 0 ? arc.firstCid : nil, pages: nil)
     v.aid = arc.aid
     v.pubdate = arc.pubdate
+    if arc.hasDimension, arc.dimension.width > 0, arc.dimension.height > 0 {
+      v.dimension = Video.Dimension(
+        width: Int(arc.dimension.width), height: Int(arc.dimension.height),
+        rotate: Int(arc.dimension.rotate))
+    }
     video = v
     course = row.isPugv
     date = row.publishTimeText

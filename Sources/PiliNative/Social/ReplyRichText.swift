@@ -24,8 +24,10 @@ extension EnvironmentValues {
 
 struct ReplyRichText: View {
   @Environment(\.replyOpenLink) private var openLink
+  @Environment(\.piliTypeface) private var typeface
   private let origin: InlineDocument, reply: Reply.Content?
   @AppStorage("reply.wordSearch") private var wordSearch = false
+  @AppStorage(ReplyTypography.scaleKey) private var replyFontScale = 1.0
   @Environment(\.replyPlayback) private var playback
   var maxLines: Int, permitsPreview: Bool, dynamicID: String
   var textStyle: UIFont.TextStyle = .body
@@ -34,8 +36,10 @@ struct ReplyRichText: View {
   var expandable = true
   /// Extra spacing between lines, in points; comments read better a little looser.
   var lineSpacing: CGFloat = 0
+  /// Whether to apply the user's dedicated comment font size scale (`reply.fontScale`).
+  var useCommentScale = false
   init(content: Reply.Content, maxLines: Int = 0, expandable: Bool = true, lineSpacing: CGFloat = 0,
-    textStyle: UIFont.TextStyle = .body) {
+    textStyle: UIFont.TextStyle = .body, useCommentScale: Bool = false) {
     origin = InlineDocument(text: content.message)
     reply = content
     self.maxLines = maxLines
@@ -44,10 +48,11 @@ struct ReplyRichText: View {
     self.expandable = expandable
     self.lineSpacing = lineSpacing
     self.textStyle = textStyle
+    self.useCommentScale = useCommentScale
   }
   init(
     nodes: [RichNode], maxLines: Int = 0, permitsPreview: Bool = true, dynamicID: String = "0",
-    textStyle: UIFont.TextStyle = .body
+    textStyle: UIFont.TextStyle = .body, useCommentScale: Bool = false
   ) {
     origin = InlineDocument(nodes: nodes)
     reply = nil
@@ -55,6 +60,7 @@ struct ReplyRichText: View {
     self.permitsPreview = permitsPreview
     self.dynamicID = dynamicID
     self.textStyle = textStyle
+    self.useCommentScale = useCommentScale
   }
   @AppStorage("emote.preview") private var preview = false
   @State private var expanded = false
@@ -67,7 +73,11 @@ struct ReplyRichText: View {
   }
   @State private var destination: Destination?
   @Environment(\.dynamicTypeSize) private var type
+  private var effectiveScale: Double { useCommentScale ? ReplyTypography.clamp(replyFontScale) : 1.0 }
+  private var effectiveSpacing: CGFloat { lineSpacing * max(1, CGFloat(effectiveScale)) }
   var body: some View {
+    let _ = type
+    let uiFont = typeface.uiFont(textStyle, scale: effectiveScale)
     let document = reply.map {
       documentCache.document(reply: $0, wordSearch: wordSearch, duration: playback?.duration)
     } ?? origin
@@ -75,12 +85,12 @@ struct ReplyRichText: View {
     if document.links.isEmpty && document.images.isEmpty && document.styles.isEmpty {
       // Most comment rows contain only prose. Let SwiftUI measure one text run, without a
       // selectable UIKit view, asynchronous overflow feedback or a sheet host in every row.
-      plain(Text(verbatim: document.text), collapsed: collapsed)
+      plain(Text(verbatim: document.text), uiFont: uiFont, collapsed: collapsed)
     } else if !(preview && permitsPreview) || document.images.isEmpty {
       // Links, styles and emotes as one SwiftUI text run: a UIKit text view per comment or
       // moment (created, filled and measured twice as each row scrolled in) dropped frames on
       // every feed. Only tapping an emote for its preview needs the text view's attachments.
-      plain(Self.text(document, images: images, textStyle: textStyle), collapsed: collapsed)
+      plain(Self.text(document, images: images, font: uiFont), uiFont: uiFont, collapsed: collapsed)
         .environment(\.openURL, OpenURLAction { url in
           guard let target = document.target(url) else { return .discarded }
           switch target {
@@ -96,7 +106,8 @@ struct ReplyRichText: View {
     VStack(alignment: .leading, spacing: 2) {
       ReplyTextBody(
         document: document, images: images, size: type, textStyle: textStyle,
-        limit: collapsed ? maxLines : 0, lineSpacing: lineSpacing, preview: preview && permitsPreview,
+        typeface: typeface, fontScale: effectiveScale,
+        limit: collapsed ? maxLines : 0, lineSpacing: effectiveSpacing, preview: preview && permitsPreview,
         onOverflow: { b in if b != overflow { overflow = b } }
       ) { u in
         guard let target = document.target(u) else { return }
@@ -117,7 +128,7 @@ struct ReplyRichText: View {
               Text("… ").foregroundStyle(.primary)
               Text("展开").foregroundStyle(.tint)
             }
-            .font(Font(UIFont.preferredFont(forTextStyle: textStyle)))
+            .font(Font(uiFont))
             .padding(.leading, 18)
             .background(
               LinearGradient(
@@ -130,7 +141,7 @@ struct ReplyRichText: View {
       if expandable && maxLines > 0 && expanded {
         Button("收起") { withAnimation(.snappy(duration: 0.25)) { expanded = false } }
           .buttonStyle(.plain).foregroundStyle(.tint)
-          .font(Font(UIFont.preferredFont(forTextStyle: .footnote)))
+          .font(Font(typeface.uiFont(.footnote, scale: effectiveScale)))
       }
     }.task(id: document.assets) { await loadImages(document.assets) }
     .modifier(ReplyDestinationSheet(destination: $destination, dynamicID: dynamicID))
@@ -159,8 +170,7 @@ struct ReplyRichText: View {
   }
   /// The document as one `Text`: styles and links as attributes, emotes as inline images sized
   /// to the line like the text view's attachments (their names show until they load).
-  private static func text(_ document: InlineDocument, images: [URL: UIImage], textStyle: UIFont.TextStyle) -> Text {
-    let font = UIFont.preferredFont(forTextStyle: textStyle)
+  private static func text(_ document: InlineDocument, images: [URL: UIImage], font: UIFont) -> Text {
     var attributed = AttributedString(document.text)
     for style in document.styles {
       guard let range = Range(style.range, in: attributed) else { continue }
@@ -191,9 +201,9 @@ struct ReplyRichText: View {
     }
     return Text("\(result)\(Text(AttributedString(attributed[cursor...])))")
   }
-  @ViewBuilder private func plain(_ text: Text, collapsed: Bool) -> some View {
-    let font = Font(UIFont.preferredFont(forTextStyle: textStyle))
-    let run = text.font(font).lineSpacing(lineSpacing)
+  @ViewBuilder private func plain(_ text: Text, uiFont: UIFont, collapsed: Bool) -> some View {
+    let font = Font(uiFont)
+    let run = text.font(font).lineSpacing(effectiveSpacing)
     let capped = run.lineLimit(maxLines).fixedSize(horizontal: false, vertical: true)
     VStack(alignment: .leading, spacing: 2) {
       if expandable && collapsed {
@@ -212,7 +222,9 @@ struct ReplyRichText: View {
       } else {
         run.lineLimit(collapsed ? maxLines : nil).fixedSize(horizontal: false, vertical: true)
         if expanded && expandable && maxLines > 0 {
-          Button("收起") { expanded = false }.font(.footnote).buttonStyle(.plain).foregroundStyle(.tint)
+          Button("收起") { expanded = false }
+            .font(Font(typeface.uiFont(.footnote, scale: effectiveScale)))
+            .buttonStyle(.plain).foregroundStyle(.tint)
         }
       }
     }.frame(maxWidth: .infinity, alignment: .leading)
@@ -267,7 +279,8 @@ private struct ReplyDestinationSheet: ViewModifier {
 
 private struct ReplyTextBody: UIViewRepresentable {
   let document: InlineDocument, images: [URL: UIImage], size: DynamicTypeSize,
-    textStyle: UIFont.TextStyle, limit: Int, lineSpacing: CGFloat,
+    textStyle: UIFont.TextStyle, typeface: TypefaceChoice, fontScale: Double,
+    limit: Int, lineSpacing: CGFloat,
     preview: Bool, onOverflow: (Bool) -> Void, open: (URL) -> Void
   final class Coordinator: NSObject, UITextViewDelegate {
     var open: (URL) -> Void
@@ -312,7 +325,8 @@ private struct ReplyTextBody: UIViewRepresentable {
   }
   struct ContentKey: Equatable {
     let document: InlineDocument, images: [URL: ObjectIdentifier], size: DynamicTypeSize
-    let textStyle: UIFont.TextStyle, limit: Int, spacing: CGFloat, preview: Bool
+    let textStyle: UIFont.TextStyle, typeface: TypefaceChoice, fontScale: Double
+    let limit: Int, spacing: CGFloat, preview: Bool
   }
   func makeCoordinator() -> Coordinator { Coordinator(open) }
   func makeUIView(context: Context) -> UITextView {
@@ -332,12 +346,13 @@ private struct ReplyTextBody: UIViewRepresentable {
   func updateUIView(_ view: UITextView, context: Context) {
     context.coordinator.open = open
     let key = ContentKey(document: document, images: images.mapValues(ObjectIdentifier.init),
-      size: size, textStyle: textStyle, limit: limit, spacing: lineSpacing, preview: preview)
+      size: size, textStyle: textStyle, typeface: typeface, fontScale: fontScale,
+      limit: limit, spacing: lineSpacing, preview: preview)
     guard context.coordinator.content != key else { return }
     context.coordinator.content = key
     context.coordinator.measured = nil
     context.coordinator.items.removeAll(keepingCapacity: true)
-    let font = UIFont.preferredFont(forTextStyle: textStyle, compatibleWith: view.traitCollection)
+    let font = typeface.uiFont(textStyle, scale: fontScale, compatibleWith: view.traitCollection)
     let paragraph = NSMutableParagraphStyle()
     paragraph.lineSpacing = lineSpacing
     let text = NSMutableAttributedString(

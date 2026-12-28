@@ -230,7 +230,7 @@ struct DetailView: View {
     }
     await model.load(
       source, cid: cid, aid: video.aid, start: start, rememberPart: multiple, playNow: playNow,
-      mediaTitle: title, step: step)
+      mediaTitle: title, step: step, expectedSize: video.expectedSize(cid: cid))
   }
   private func videoSurface(_ video: Video) -> some View {
     let decoration = ZStack(alignment: .bottom) {
@@ -577,12 +577,20 @@ struct DetailView: View {
       guard prepared != key, detailOwner == (accounts.state.active ?? "") else { return nil }
       return { manualTicket = key; retryPlayback += 1 }
     }
+    let hintedSize: CGSize = {
+      let fromDetail = detail?.expectedSize(cid: cid) ?? .zero
+      if fromDetail != .zero { return fromDetail }
+      let fromSource = source.expectedSize(cid: cid)
+      if fromSource != .zero { return fromSource }
+      return ArchiveDetailPrefetch.shared.cachedSize(bvid: source.bvid, cid: cid)
+    }()
     return PlaybackPanels(
       model: model, key: source.bvid, canDiscuss: showReplies, selection: $panelOverride,
       full: { theater = true }, startDeferred: deferred, playlist: JoinedPlaybackPanels.merge(libraryPanel, archivePlaylist(video), fullscreen: false), creator: creatorPanel,
       accessory: AnyView(bulletAccessory),
       commentCount: commentCount ?? (detail ?? video).stat?.reply.map(Int64.init),
-      related: detail != nil && relatedShown ? AnyView(ArchiveRelatedList(bvid: video.bvid).id(video.bvid)) : nil
+      related: detail != nil && relatedShown ? AnyView(ArchiveRelatedList(bvid: video.bvid).id(video.bvid)) : nil,
+      initialPictureSize: hintedSize
     ) {
       if let cid, prepared == ticket(video, cid) {
         videoSurface(video)
@@ -641,6 +649,9 @@ struct DetailView: View {
         do {
           let v = try await ArchiveDetailPrefetch.shared.detail(source.bvid)
           try Task.checkCancellation()
+          guard accounts.state.active == uid else { return }
+          // Publish detail immediately so portrait dimensions and metadata apply before waiting on /v2 resume lookup.
+          detail = v
           let parts = v.pages ?? []
           let first = parts.first?.cid ?? v.cid
           let requestedCID = following == nil ? initialCID : pickedPart
@@ -691,6 +702,8 @@ struct DetailView: View {
             local: LastArchivePart.recall(LastArchivePart.key(v.bvid, uid: uid)), remote: remote,
             saveTime: true)
           cid=startHint?.cid
+          let resolved = v.expectedSize(cid: cid)
+          if resolved != .zero { model.seedPictureSize(resolved) }
           if following==nil,requestedCID==nil,firstPage==nil,startSeconds==nil,pointFromList==nil{
             offeredOn=cid
             offeredPart=ArchiveStart.offer(parts,current:cid,enabled:continuePart,local:LastArchivePart.recall(LastArchivePart.key(v.bvid,uid:uid)),remote:remote,keepTime:true)
