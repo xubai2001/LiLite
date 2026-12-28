@@ -6,7 +6,13 @@ on:
       - main
       - "feat/**"
       - "fix/**"
+    paths-ignore:
+      - ".github/workflows/promote-release.yml"
+      - "**/*.md"
   pull_request:
+    paths-ignore:
+      - ".github/workflows/promote-release.yml"
+      - "**/*.md"
   workflow_dispatch:
     inputs:
       build_mode:
@@ -29,7 +35,7 @@ on:
           - xcode-27
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: ios-build-${{ github.ref }}
@@ -172,3 +178,51 @@ jobs:
           path: dist/*.ipa
           if-no-files-found: error
           retention-days: 30
+
+      - name: Update rolling prerelease IPA
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_MODE: ${{ inputs.build_mode || 'release' }}
+        run: |
+          set -euo pipefail
+          IPA_SRC=$(ls dist/*.ipa | head -n 1)
+          ASSET_NAME="LiLite-iOS26-unsigned.ipa"
+          ASSET_PATH="/tmp/${ASSET_NAME}"
+          cp "$IPA_SRC" "$ASSET_PATH"
+
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          BUILD_TIME=$(date -u +"%Y-%m-%d %H:%M UTC")
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          NOTES_FILE="/tmp/prerelease-notes.md"
+          printf '%s\n' \
+            '此预发布版本在每次编译完成后自动覆盖更新，始终保留最新一份免签 `.ipa` 安装包。' \
+            '' \
+            "- **构建提交**：\`${SHORT_SHA}\`（分支 \`${GITHUB_REF_NAME}\`）" \
+            "- **构建模式**：\`${BUILD_MODE}\`" \
+            "- **更新时间**：${BUILD_TIME}" \
+            "- **构建记录**：[Actions #${GITHUB_RUN_ID}](${RUN_URL})" \
+            > "$NOTES_FILE"
+
+          git tag -f prerelease "${GITHUB_SHA}"
+          git push -f origin refs/tags/prerelease
+
+          if gh release view prerelease -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            OLD_ASSETS=$(gh release view prerelease -R "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')
+            for old in $OLD_ASSETS; do
+              if [ "$old" != "$ASSET_NAME" ]; then
+                gh release delete-asset prerelease "$old" -R "${GITHUB_REPOSITORY}" --yes || true
+              fi
+            done
+            gh release upload prerelease "$ASSET_PATH" -R "${GITHUB_REPOSITORY}" --clobber
+            gh release edit prerelease -R "${GITHUB_REPOSITORY}" \
+              --prerelease \
+              --title "LiLite iOS 26 预览版 (prerelease)" \
+              --notes-file "$NOTES_FILE"
+          else
+            gh release create prerelease "$ASSET_PATH" -R "${GITHUB_REPOSITORY}" \
+              --prerelease \
+              --target "${GITHUB_SHA}" \
+              --title "LiLite iOS 26 预览版 (prerelease)" \
+              --notes-file "$NOTES_FILE"
+          fi
