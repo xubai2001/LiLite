@@ -4,19 +4,28 @@ import UIKit
 /// Keep the system tab bar and its delegate, adding the existing reselect-to-top action.
 struct NativeTabReselect: UIViewControllerRepresentable {
   let tab: MainTab
+  var onTabBarController: ((UITabBarController) -> Void)? = nil
   let reselected: (MainTab) -> Void
-  func makeUIViewController(context: Context) -> Probe { Probe(tab: tab, reselected: reselected) }
+  func makeUIViewController(context: Context) -> Probe {
+    Probe(tab: tab, onTabBarController: onTabBarController, reselected: reselected)
+  }
   func updateUIViewController(_ controller: Probe, context: Context) {
-    controller.mainTab = tab; controller.reselected = reselected; controller.attach()
+    controller.mainTab = tab
+    controller.onTabBarController = onTabBarController
+    controller.reselected = reselected
+    controller.attach()
   }
   static func dismantleUIViewController(_ controller: Probe, coordinator: ()) { controller.detach() }
   final class Probe: UIViewController {
     var mainTab: MainTab
+    var onTabBarController: ((UITabBarController) -> Void)?
     var reselected: (MainTab) -> Void
     private let token = UUID()
     private weak var attached: UITabBarController?
-    init(tab: MainTab, reselected: @escaping (MainTab) -> Void) {
-      self.mainTab = tab; self.reselected = reselected
+    init(tab: MainTab, onTabBarController: ((UITabBarController) -> Void)?, reselected: @escaping (MainTab) -> Void) {
+      self.mainTab = tab
+      self.onTabBarController = onTabBarController
+      self.reselected = reselected
       super.init(nibName: nil, bundle: nil)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -27,6 +36,7 @@ struct NativeTabReselect: UIViewControllerRepresentable {
     override func viewDidAppear(_ animated: Bool) { super.viewDidAppear(animated); attach() }
     func attach() {
       guard isViewLoaded, view.window != nil, let controller = tabBarController else { return }
+      onTabBarController?(controller)
       var item: UIViewController = self
       while let parent = item.parent, parent !== controller { item = parent }
       guard item.parent === controller else { return }

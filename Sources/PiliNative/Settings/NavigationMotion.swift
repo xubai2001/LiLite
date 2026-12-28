@@ -124,55 +124,120 @@ private let debugAnimationSpeed = ProcessInfo.processInfo.environment["PILI_ANIM
     return MotionAnimator(mode: mode, opening: operation != .pop)
   }
 }
-/// UIKit's `clearsSelectionOnViewWillAppear` for SwiftUI lists: when a page comes back into view,
-/// the row that opened the page above it is deselected along with the transition, and selected
-/// again if the swipe back is called off. SwiftUI leaves that row selected after some pops in
-/// deeper stacks (我的 → 追番追剧 → a season), which shows as a row missing its separators.
+/// UIKit's `clearsSelectionOnViewWillAppear` for SwiftUI lists: clears selection and iOS 26
+/// interactive HDR cell highlight states cleanly before and after pops so returning rows never
+/// flash bright or remain highlighted after a swipe back.
 @MainActor enum ListRowSelection {
-  /// Asked for the animator before the transition starts: deselect alongside it once it runs.
+  /// Asked for the animator before the transition starts: deselect cleanly once it runs.
   static func clear(returningTo page: UIViewController, in nav: UINavigationController) {
+    clearImmediately(in: page)
     DispatchQueue.main.async { [weak page, weak nav] in
       guard let page, let nav else { return }
       clear(in: page, along: nav.transitionCoordinator)
     }
   }
-  private struct Marked {
-    var selected: [(list: UICollectionView, rows: [IndexPath])] = []
-    // A tap that opened the page can also leave its row highlighted (the touch never ended in the
-    // list), which hides the same separators.
-    var pressed: [UICollectionViewCell] = []
-    var isEmpty: Bool { selected.isEmpty && pressed.isEmpty }
+
+  private static func stripLayerAnimations(_ view: UIView) {
+    view.layer.removeAllAnimations()
+    for sub in view.subviews {
+      stripLayerAnimations(sub)
+    }
   }
-  private static func scan(_ root: UIView) -> Marked {
-    var marked = Marked()
-    func visit(_ view: UIView) {
-      if let list = view as? UICollectionView {
-        if let rows = list.indexPathsForSelectedItems, !rows.isEmpty { marked.selected.append((list, rows)) }
-        marked.pressed += list.visibleCells.filter { $0.isHighlighted || $0.isSelected }
+
+  /// Synchronously clears all selected/highlighted list rows and stuck iOS 26 HDR press/selection
+  /// highlight animations without creating new CoreAnimation transactions.
+  /// Returns the identifiers of cells that were selected or highlighted so post-window passes can
+  /// keep scrubbing those exact cells even after `deselectItem` flips `isSelected` to `false`.
+  @discardableResult
+  static func clearImmediately(
+    in page: UIViewController?, extraMarked: Set<ObjectIdentifier> = []
+  ) -> Set<ObjectIdentifier> {
+    guard let root = page?.viewIfLoaded else { return extraMarked }
+    var touched = extraMarked
+    UIView.performWithoutAnimation {
+      func visit(_ view: UIView) {
+        if let list = view as? UICollectionView {
+          let selectedPaths = list.indexPathsForSelectedItems ?? []
+          for row in selectedPaths {
+            if let cell = list.cellForItem(at: row) { touched.insert(ObjectIdentifier(cell)) }
+            list.deselectItem(at: row, animated: false)
+          }
+          for cell in list.visibleCells {
+            let id = ObjectIdentifier(cell)
+            let wasMarked = cell.isHighlighted || cell.isSelected || touched.contains(id)
+            if wasMarked { touched.insert(id) }
+            if cell.isHighlighted { cell.isHighlighted = false }
+            if cell.isSelected { cell.isSelected = false }
+            cell.setNeedsUpdateConfiguration()
+            cell.setNeedsLayout()
+            cell.layoutIfNeeded()
+            if wasMarked {
+              stripLayerAnimations(cell)
+            } else {
+              // Even if UIKit already flipped isSelected back to false (or deselected while offscreen),
+              // iOS 26 Liquid Glass cells can hold an in-flight HDR highlight on background/chrome subviews.
+              cell.layer.removeAllAnimations()
+              for sub in cell.subviews where sub !== cell.contentView {
+                stripLayerAnimations(sub)
+              }
+            }
+          }
+        } else if let table = view as? UITableView {
+          let selectedPaths = table.indexPathsForSelectedRows ?? []
+          for row in selectedPaths {
+            if let cell = table.cellForRow(at: row) { touched.insert(ObjectIdentifier(cell)) }
+            table.deselectRow(at: row, animated: false)
+          }
+          for cell in table.visibleCells {
+            let id = ObjectIdentifier(cell)
+            let wasMarked = cell.isHighlighted || cell.isSelected || touched.contains(id)
+            if wasMarked { touched.insert(id) }
+            if cell.isHighlighted { cell.isHighlighted = false }
+            if cell.isSelected { cell.isSelected = false }
+            cell.setNeedsUpdateConfiguration()
+            cell.setNeedsLayout()
+            cell.layoutIfNeeded()
+            if wasMarked {
+              stripLayerAnimations(cell)
+            } else {
+              cell.layer.removeAllAnimations()
+              for sub in cell.subviews where sub !== cell.contentView {
+                stripLayerAnimations(sub)
+              }
+            }
+          }
+        } else if let control = view as? UIControl, control.isHighlighted {
+          control.isHighlighted = false
+        }
+        for sub in view.subviews { visit(sub) }
       }
-      for sub in view.subviews { visit(sub) }
+      visit(root)
     }
-    visit(root)
-    return marked
+    return touched
   }
-  private static func unmark(_ marked: Marked, animated: Bool) {
-    for (list, rows) in marked.selected { for row in rows { list.deselectItem(at: row, animated: animated) } }
-    for cell in marked.pressed {
-      cell.isHighlighted = false
-      cell.isSelected = false
+
+  /// Sweeps immediately and across the post-pop RunLoop turns (after `didShowViewController` and
+  /// SwiftUI's `NavigationStack` commit) so SwiftUI cannot re-highlight the row after settling.
+  static func sweepAfterPop(in page: UIViewController?, extraMarked: Set<ObjectIdentifier> = []) {
+    guard let page else { return }
+    let tracked = clearImmediately(in: page, extraMarked: extraMarked)
+    DispatchQueue.main.async { [weak page] in
+      clearImmediately(in: page, extraMarked: tracked)
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak page] in
+      clearImmediately(in: page, extraMarked: tracked)
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { [weak page] in
+      clearImmediately(in: page, extraMarked: tracked)
     }
   }
+
   static func clear(in page: UIViewController, along coordinator: UIViewControllerTransitionCoordinator?) {
-    guard let root = page.viewIfLoaded else { return }
-    let marked = scan(root)
-    guard let coordinator else { unmark(marked, animated: false); return }
-    coordinator.animate(alongsideTransition: { _ in unmark(marked, animated: true) }, completion: { context in
-      if context.isCancelled {
-        for (list, rows) in marked.selected { for row in rows { list.selectItem(at: row, animated: false, scrollPosition: []) } }
-        return
-      }
-      // SwiftUI can mark the row again as the page settles: sweep once the transition is over.
-      unmark(scan(root), animated: false)
+    let tracked = clearImmediately(in: page)
+    guard let coordinator else { return }
+    coordinator.animate(alongsideTransition: nil, completion: { [weak page] context in
+      guard !context.isCancelled else { return }
+      sweepAfterPop(in: page, extraMarked: tracked)
     })
   }
 }
@@ -186,7 +251,12 @@ final class MotionAnimator: NSObject, UIViewControllerAnimatedTransitioning {
     }
     let parent = ctx.containerView, frame = ctx.finalFrame(for: dest)
     new.frame = frame.isEmpty ? parent.bounds : frame
-    if opening { parent.addSubview(new) } else { parent.insertSubview(new, belowSubview: old) }
+    if opening { parent.addSubview(new) } else {
+      parent.insertSubview(new, belowSubview: old)
+      // Flush unselected cell configurations once `dest.view` is in the window, before the
+      // interactive transition's CoreAnimation block begins.
+      ListRowSelection.clearImmediately(in: dest)
+    }
     let front = opening ? new : old, back = opening ? old : new
     let w = parent.bounds.width, h = parent.bounds.height
     let duration = transitionDuration(using: ctx)

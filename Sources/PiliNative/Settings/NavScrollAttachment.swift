@@ -37,6 +37,7 @@ struct NavScrollAttachment: UIViewRepresentable {
     visit(root)
     return best
   }
+  var onTabBar: ((UITabBarController) -> Void)? = nil
   let change: (CGFloat, Bool, UIScrollView) -> Void
   /// Called when the finger lifts, with the vertical velocity (points/s, positive = scrolling down).
   var ended: ((CGFloat) -> Void)? = nil
@@ -51,6 +52,7 @@ struct NavScrollAttachment: UIViewRepresentable {
   }
   final class Marker: UIView {
     var mounted: ((UIView) -> Void)?
+    var onTabBar: ((UITabBarController) -> Void)?
     var handle: ((CGFloat, Bool, UIScrollView) -> Void)?
     var release: ((CGFloat) -> Void)?
     private let probe = TapProbe()
@@ -84,13 +86,19 @@ struct NavScrollAttachment: UIViewRepresentable {
       guard let window else { return }
       var responder: UIResponder? = self
       var view: UIView?
+      var tabs: UITabBarController?
       while let r = responder {
+        if let tc = r as? UITabBarController, tabs == nil {
+          tabs = tc
+        }
         if let vc = r as? UIViewController {
+          if tabs == nil, let tc = vc.tabBarController { tabs = tc }
           if let first = vc.navigationController?.viewControllers.first, let root = first.viewIfLoaded,
             isDescendant(of: root)
           {
             view = root
             owner = first
+            if tabs == nil { tabs = first.tabBarController }
             break
           }
           if view == nil, let v = vc.viewIfLoaded, v.bounds.width > 64, v.bounds.height > 64 {
@@ -99,6 +107,7 @@ struct NavScrollAttachment: UIViewRepresentable {
         }
         responder = r.next
       }
+      if let tabs { onTabBar?(tabs) }
       let target = view ?? window
       mounted?(target)
       if host !== target {
@@ -150,12 +159,14 @@ struct NavScrollAttachment: UIViewRepresentable {
   func makeUIView(context: Context) -> Marker {
     let v = Marker()
     v.mounted = mounted
+    v.onTabBar = onTabBar
     v.handle = change
     v.release = ended
     return v
   }
   func updateUIView(_ view: Marker, context: Context) {
     view.mounted = mounted
+    view.onTabBar = onTabBar
     view.handle = change
     view.release = ended
   }
@@ -163,6 +174,7 @@ struct NavScrollAttachment: UIViewRepresentable {
     view.clear()
     view.handle = nil
     view.release = nil
+    view.onTabBar = nil
     view.mounted = nil
   }
 }

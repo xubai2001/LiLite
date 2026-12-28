@@ -181,7 +181,6 @@ struct LeadingEdgeNavigation: UIViewControllerRepresentable {
     let g = UIPanGestureRecognizer(target: self, action: #selector(drag(_:)))
     g.maximumNumberOfTouches = 1
     g.delaysTouchesBegan = false
-    g.delaysTouchesEnded = false
     g.delegate = self
     nav.view.addGestureRecognizer(g)
     // Disable UIKit's built-in content-pop recognizer so it never deadlocks with StackBackSwipe
@@ -303,8 +302,12 @@ struct LeadingEdgeNavigation: UIViewControllerRepresentable {
     if other === nav.interactivePopGestureRecognizer || other === nav.piliContentPopGesture {
       return true
     }
-    if other.delegate is StackBackSwipe || other.delegate is LeadingEdgeNavigation.Probe
-      || other is UITapGestureRecognizer || other is UILongPressGestureRecognizer {
+    if other.delegate is StackBackSwipe || other.delegate is LeadingEdgeNavigation.Probe {
+      return false
+    }
+    // Keep true long-press context menus responsive, while still gating 0-duration press-highlight
+    // recognizers so starting a back swipe never flashes an iOS 26 HDR cell highlight.
+    if let lp = other as? UILongPressGestureRecognizer, lp.minimumPressDuration >= 0.25 {
       return false
     }
     guard let ownerView = owner.viewIfLoaded, let otherView = other.view else { return false }
@@ -451,14 +454,27 @@ struct NavigationPopBlock: UIViewControllerRepresentable {
   /// `touch` is where the finger went down, in the navigation controller's view.
   func begin(in nav: UINavigationController, rtl: Bool, touch: CGPoint, completion: @escaping () -> Void) {
     original = nav.delegate
-    zoom = nav.topViewController.flatMap { CardZoom.interactivePop(from: $0, touch: touch, rtl: rtl) }
+    let outgoing = nav.topViewController
+    let returning = nav.viewControllers.dropLast().last
+    // Clear both outgoing touch-down highlights and returning row selection BEFORE starting the
+    // interactive pop, so UIKit/SwiftUI never launches a scrubbed iOS 26 HDR highlight animation
+    // inside `UIPercentDrivenInteractiveTransition`.
+    let markedOutgoing = ListRowSelection.clearImmediately(in: outgoing)
+    let markedReturning = ListRowSelection.clearImmediately(in: returning)
+    zoom = outgoing.flatMap { CardZoom.interactivePop(from: $0, touch: touch, rtl: rtl) }
     animator = zoom ?? MotionAnimator(mode: rtl ? .fromLeft : .fromRight, opening: false)
     interaction.completionCurve = .easeOut
     nav.delegate = self
     let popped = nav.popViewController(animated: true)
-    if popped != nil, let back = nav.topViewController { ListRowSelection.clear(in: back, along: nav.transitionCoordinator) }
-    let finish = { [self] in
+    let back = popped != nil ? nav.topViewController : nil
+    if let back { ListRowSelection.clearImmediately(in: back, extraMarked: markedReturning) }
+    let finish = { [self, weak back, weak outgoing] in
       if nav.delegate === self { nav.delegate = original }
+      if let back, nav.topViewController === back {
+        ListRowSelection.sweepAfterPop(in: back, extraMarked: markedReturning)
+      } else if let outgoing, nav.topViewController === outgoing {
+        ListRowSelection.sweepAfterPop(in: outgoing, extraMarked: markedOutgoing)
+      }
       completion()
     }
     if popped != nil, let transition = nav.transitionCoordinator,

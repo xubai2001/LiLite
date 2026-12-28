@@ -55,12 +55,298 @@ struct HomeChannelTopAction: Equatable {
   }
   static func == (a: Self, b: Self) -> Bool { a.chrome === b.chrome }
 }
+/// Drives animated expansion of the iOS 26 Liquid Glass Dock bar directly on `UITabBarController`.
+///
+/// Switching SwiftUI's `.tabBarMinimizeBehavior` flips `UITabBarController.tabBarMinimizeBehavior`
+/// outside any UIKit animation block, causing an instant frame snap. Driving UIKit directly inside
+/// a `.flushUpdates` spring animation — and falling back to a pixel-exact FLIP spring morph if
+/// UIKit suppresses implicit animations in its setter — guarantees a smooth expand animation
+/// matching the native shrink morph.
+@MainActor private enum DockExpandAnimator {
+  private struct Entry {
+    weak var view: UIView?
+    let frame: CGRect
+    let alpha: CGFloat
+    let hidden: Bool
+    let animCount: Int
+  }
+
+  private struct Snapshot {
+    var entries: [ObjectIdentifier: Entry] = [:]
+    var leadingPillRect: CGRect?
+    var barFrame: CGRect = .zero
+    var barAnimCount = 0
+  }
+
+  private static var generation = 0
+
+  static func cancelPending() {
+    generation &+= 1
+  }
+
+  private static func layerAnimationCount(_ layer: CALayer) -> Int {
+    var count = layer.animationKeys()?.count ?? 0
+    if let sublayers = layer.sublayers {
+      for sub in sublayers where sub.delegate == nil {
+        count += sub.animationKeys()?.count ?? 0
+      }
+    }
+    return count
+  }
+
+  private static func containsVisualEffectView(_ view: UIView) -> Bool {
+    if view is UIVisualEffectView { return true }
+    for sub in view.subviews {
+      if containsVisualEffectView(sub) { return true }
+    }
+    return false
+  }
+
+  private static func capture(in bar: UITabBar, usePresentation: Bool) -> Snapshot {
+    var snap = Snapshot()
+    snap.barFrame = usePresentation ? (bar.layer.presentation()?.frame ?? bar.frame) : bar.frame
+    snap.barAnimCount = layerAnimationCount(bar.layer)
+    let barWidth = bar.bounds.width
+    let barMidX = bar.bounds.midX
+    let barHeight = bar.bounds.height
+    let rtl = bar.effectiveUserInterfaceLayoutDirection == .rightToLeft
+
+    func visit(_ view: UIView, depth: Int) {
+      if depth > 0 {
+        let frame = usePresentation ? (view.layer.presentation()?.frame ?? view.frame) : view.frame
+        snap.entries[ObjectIdentifier(view)] = Entry(
+          view: view,
+          frame: frame,
+          alpha: view.alpha,
+          hidden: view.isHidden,
+          animCount: layerAnimationCount(view.layer)
+        )
+        if depth <= 6, !view.isHidden, view.alpha > 0.05 {
+          let rect = view.convert(view.bounds, to: bar)
+          if rect.height >= 36, rect.height <= barHeight + 16,
+             rect.width >= 36, rect.width < barWidth * 0.96 {
+            let onLeadingSide = rtl ? rect.midX > barMidX : rect.midX < barMidX
+            if onLeadingSide || rect.width > barWidth * 0.48 {
+              if let existing = snap.leadingPillRect {
+                if rect.width > existing.width { snap.leadingPillRect = rect }
+              } else {
+                snap.leadingPillRect = rect
+              }
+            }
+          }
+        }
+      }
+      guard depth < 12 else { return }
+      for sub in view.subviews { visit(sub, depth: depth + 1) }
+    }
+    visit(bar, depth: 0)
+    return snap
+  }
+
+  private static func hasNativeAnimation(
+    on target: UIView, upTo bar: UITabBar, before: Snapshot, after: Snapshot
+  ) -> Bool {
+    var current: UIView? = target
+    while let v = current {
+      if v === bar {
+        if after.barAnimCount > before.barAnimCount { return true }
+        break
+      }
+      let id = ObjectIdentifier(v)
+      let afterCount = after.entries[id]?.animCount ?? layerAnimationCount(v.layer)
+      let beforeCount = before.entries[id]?.animCount ?? 0
+      if afterCount > beforeCount { return true }
+      current = v.superview
+    }
+    return false
+  }
+
+  static func expand(_ tabs: UITabBarController, reduce: Bool) {
+    guard tabs.tabBarMinimizeBehavior != .never else { return }
+    generation &+= 1
+    let ticket = generation
+    let bar = tabs.tabBar
+    let canAnimate = !reduce
+      && bar.window != nil
+      && !bar.isHidden
+      && bar.alpha > 0.05
+      && bar.bounds.width >= 120
+      && bar.frame.minY > tabs.view.bounds.midY
+    guard canAnimate else {
+      tabs.tabBarMinimizeBehavior = .never
+      tabs.updatePropertiesIfNeeded()
+      tabs.view.layoutIfNeeded()
+      bar.layoutIfNeeded()
+      return
+    }
+
+    let before = capture(in: bar, usePresentation: true)
+
+    // First try iOS 26's native UIKit animated property + layout flush.
+    UIView.animate(
+      withDuration: 0.48,
+      delay: 0,
+      usingSpringWithDamping: 0.84,
+      initialSpringVelocity: 0.35,
+      options: [.allowUserInteraction, .beginFromCurrentState, .flushUpdates]
+    ) {
+      tabs.tabBarMinimizeBehavior = .never
+      tabs.updatePropertiesIfNeeded()
+      tabs.view.setNeedsLayout()
+      tabs.view.layoutIfNeeded()
+      bar.setNeedsLayout()
+      bar.layoutIfNeeded()
+    }
+
+    let after = capture(in: bar, usePresentation: false)
+    if applyFlipMorphIfNeeded(in: bar, before: before, after: after) {
+      return
+    }
+
+    // If UIKit deferred the tab bar relayout to the next RunLoop pass, catch it right after that pass.
+    Task { @MainActor [weak tabs, weak bar] in
+      await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+        DispatchQueue.main.async { cont.resume() }
+      }
+      guard generation == ticket, let tabs, let bar, tabs.tabBarMinimizeBehavior == .never else { return }
+      let settled = capture(in: bar, usePresentation: false)
+      _ = applyFlipMorphIfNeeded(in: bar, before: before, after: settled)
+    }
+  }
+
+  /// Returns `true` if the bar has already transitioned (either animated natively by UIKit or
+  /// via our FLIP spring morph), or `false` if layout has not updated yet.
+  @discardableResult
+  private static func applyFlipMorphIfNeeded(
+    in bar: UITabBar, before: Snapshot, after: Snapshot
+  ) -> Bool {
+    // 1. Find matched subviews whose width expanded significantly (minimized circle -> full pill).
+    var expandedCandidates: [(view: UIView, before: CGRect, after: CGRect)] = []
+    for (id, afterEntry) in after.entries {
+      guard let view = afterEntry.view,
+            let beforeEntry = before.entries[id],
+            !afterEntry.hidden, afterEntry.alpha > 0.05,
+            beforeEntry.frame.width >= 24, afterEntry.frame.height >= 24,
+            afterEntry.frame.width > beforeEntry.frame.width + 20,
+            view.superview != nil
+      else { continue }
+      expandedCandidates.append((view, beforeEntry.frame, afterEntry.frame))
+    }
+
+    // Keep only outermost expanding containers so parent and child are never double-scaled.
+    var morphTargets = expandedCandidates.filter { candidate in
+      !expandedCandidates.contains { other in
+        other.view !== candidate.view && candidate.view.isDescendant(of: other.view)
+      }
+    }
+
+    // 2. Fallback if UIKit swapped the pill view instance instead of resizing it in place.
+    if morphTargets.isEmpty,
+       let beforePill = before.leadingPillRect,
+       let afterPill = after.leadingPillRect,
+       beforePill.width < bar.bounds.width * 0.5,
+       afterPill.width > beforePill.width + 20 {
+      var bestView: UIView?
+      var bestDiff = CGFloat.greatestFiniteMagnitude
+      for sub in bar.subviews where !sub.isHidden && sub.alpha > 0.05 {
+        let r = sub.convert(sub.bounds, to: bar)
+        let diff = abs(r.width - afterPill.width) + abs(r.midX - afterPill.midX)
+        if diff < bestDiff, r.width > beforePill.width + 20 {
+          bestDiff = diff
+          bestView = sub
+        }
+      }
+      if let target = bestView {
+        let beforeInSuper = target.superview.map { bar.convert(beforePill, to: $0) } ?? beforePill
+        morphTargets = [(target, beforeInSuper, target.frame)]
+      }
+    }
+
+    // 3. Last-resort fallback if the UITabBar frame itself grew horizontally.
+    if morphTargets.isEmpty,
+       before.barFrame.width >= 36,
+       after.barFrame.width > before.barFrame.width + 20 {
+      morphTargets = [(bar, before.barFrame, after.barFrame)]
+    }
+
+    guard !morphTargets.isEmpty else { return false }
+
+    // If UIKit already attached a native CoreAnimation to any expanding pill, let Apple's native
+    // Liquid Glass morph play untouched.
+    if morphTargets.contains(where: { hasNativeAnimation(on: $0.view, upTo: bar, before: before, after: after) }) {
+      return true
+    }
+
+    // 4. Newly revealed non-glass tab items/labels fade in smoothly while the pill springs open.
+    // Never animate alpha on a UIVisualEffectView (breaks Liquid Glass refraction).
+    var fadeCandidates: [(view: UIView, targetAlpha: CGFloat)] = []
+    for (id, afterEntry) in after.entries {
+      guard let view = afterEntry.view,
+            !afterEntry.hidden, afterEntry.alpha > 0.05,
+            afterEntry.frame.width >= 8, afterEntry.frame.height >= 8,
+            !containsVisualEffectView(view)
+      else { continue }
+      let wasInvisible: Bool
+      if let prev = before.entries[id] {
+        wasInvisible = prev.hidden || prev.alpha < 0.05 || prev.frame.width < 2 || prev.frame.height < 2
+      } else {
+        wasInvisible = true
+      }
+      guard wasInvisible else { continue }
+      // Never fade out the glass morph container itself or its ancestors.
+      let protectsContainer = morphTargets.contains { target in
+        target.view === view || target.view.isDescendant(of: view)
+      }
+      if !protectsContainer {
+        fadeCandidates.append((view, afterEntry.alpha))
+      }
+    }
+    let fadeIns = fadeCandidates.filter { candidate in
+      !fadeCandidates.contains { other in
+        other.view !== candidate.view && candidate.view.isDescendant(of: other.view)
+      }
+    }
+
+    let rtl = bar.effectiveUserInterfaceLayoutDirection == .rightToLeft
+    UIView.performWithoutAnimation {
+      for target in morphTargets {
+        let bf = target.before, af = target.after
+        let sx = max(0.28, min(1.0, bf.width / max(1, af.width)))
+        let sy = max(0.82, min(1.0, bf.height / max(1, af.height)))
+        let scaledW = af.width * sx
+        let dx = rtl ? (bf.maxX - scaledW / 2) - af.midX : (bf.minX + scaledW / 2) - af.midX
+        let dy = bf.midY - af.midY
+        target.view.transform = CGAffineTransform(translationX: dx, y: dy).scaledBy(x: sx, y: sy)
+      }
+      for item in fadeIns {
+        item.view.alpha = 0
+      }
+    }
+
+    UIView.animate(
+      withDuration: 0.46,
+      delay: 0,
+      usingSpringWithDamping: 0.82,
+      initialSpringVelocity: 0.4,
+      options: [.allowUserInteraction, .beginFromCurrentState]
+    ) {
+      for target in morphTargets { target.view.transform = .identity }
+      for item in fadeIns { item.view.alpha = item.targetAlpha }
+    } completion: { finished in
+      guard finished else { return }
+      for target in morphTargets { target.view.transform = .identity }
+      for item in fadeIns { item.view.alpha = item.targetAlpha }
+    }
+    return true
+  }
+}
+
 @MainActor @Observable private final class NavigationChrome {
   private(set) var visible: [MainTab: Bool] = [:]
   private(set) var fraction = 1.0
-  /// When true, temporarily sets `.tabBarMinimizeBehavior(.never)` so the iOS 26 Dock expands
-  /// immediately upon any downward swipe without needing to scroll all the way back to the top.
-  private(set) var dockExpanded = false
+  /// Tracks whether we temporarily expanded the iOS 26 Dock on a downward swipe.
+  @ObservationIgnored private var dockExpanded = false
+  @ObservationIgnored private weak var tabController: UITabBarController?
   @ObservationIgnored private var owners: [MainTab: UUID] = [:]
   @ObservationIgnored var listen = false
   @ObservationIgnored var collapseBottom = false
@@ -73,6 +359,34 @@ struct HomeChannelTopAction: Equatable {
   private final class WeakView {
     weak var value: UIView?
     init(_ view: UIView) { value = view }
+  }
+  func attach(_ controller: UITabBarController) {
+    if tabController !== controller {
+      tabController = controller
+    }
+    syncDockBehavior()
+  }
+  func syncDockBehavior() {
+    guard let tabs = tabController else { return }
+    let target: UITabBarController.MinimizeBehavior = (collapseBottom && !dockExpanded) ? .onScrollDown : .never
+    if tabs.tabBarMinimizeBehavior != target {
+      tabs.tabBarMinimizeBehavior = target
+    }
+  }
+  private func expandDockAnimated() {
+    guard collapseBottom, !dockExpanded else { return }
+    dockExpanded = true
+    if let tabs = tabController {
+      DockExpandAnimator.expand(tabs, reduce: reduce)
+    }
+  }
+  private func rearmDockMinimize() {
+    guard dockExpanded else { return }
+    dockExpanded = false
+    DockExpandAnimator.cancelPending()
+    if let tabs = tabController, collapseBottom, tabs.tabBarMinimizeBehavior != .onScrollDown {
+      tabs.tabBarMinimizeBehavior = .onScrollDown
+    }
   }
   func mount(_ view: UIView, for tab: MainTab) { mounted[tab] = WeakView(view) }
   func show(_ t: MainTab, _ token: UUID) {
@@ -87,7 +401,9 @@ struct HomeChannelTopAction: Equatable {
   func reset() {
     if fraction != 1 { fraction = 1 }
     dockTravel = 0
-    if dockExpanded { dockExpanded = false }
+    dockExpanded = false
+    DockExpandAnimator.cancelPending()
+    syncDockBehavior()
   }
   @ObservationIgnored private var travel: CGFloat = 0
   @ObservationIgnored private var dockTravel: CGFloat = 0
@@ -100,16 +416,14 @@ struct HomeChannelTopAction: Equatable {
     if collapseBottom {
       if top {
         dockTravel = 0
-        if dockExpanded { dockExpanded = false }
+        rearmDockMinimize()
       } else {
         if delta != 0, (delta > 0) != (dockTravel > 0) { dockTravel = 0 }
         dockTravel += delta
         if dockTravel < -10 {
-          if !dockExpanded {
-            withAnimation(reduce ? nil : .smooth(duration: 0.28)) { dockExpanded = true }
-          }
+          expandDockAnimated()
         } else if dockTravel > 10 {
-          if dockExpanded { dockExpanded = false }
+          rearmDockMinimize()
         }
       }
     }
@@ -134,10 +448,10 @@ struct HomeChannelTopAction: Equatable {
     guard t == active, visible[t] == true else { return }
     if collapseBottom {
       dockTravel = 0
-      if velocity < -180, !dockExpanded {
-        withAnimation(reduce ? nil : .smooth(duration: 0.28)) { dockExpanded = true }
-      } else if velocity > 240, dockExpanded {
-        dockExpanded = false
+      if velocity < -180 {
+        expandDockAnimated()
+      } else if velocity > 240 {
+        rearmDockMinimize()
       }
     }
     guard listen else { return }
@@ -177,9 +491,14 @@ private struct TabRootMarker: ViewModifier {
   func body(content: Content) -> some View {
     content.background {
       if let chrome, owner == tab {
-        NavScrollAttachment(mounted: { chrome.mount($0, for: tab) }, change: { delta, top, scroll in
-          chrome.drag(tab, delta: delta, top: top, scroll: scroll)
-        }, ended: { velocity in chrome.release(tab, velocity: velocity) })
+        NavScrollAttachment(
+          mounted: { chrome.mount($0, for: tab) },
+          onTabBar: { chrome.attach($0) },
+          change: { delta, top, scroll in
+            chrome.drag(tab, delta: delta, top: top, scroll: scroll)
+          },
+          ended: { velocity in chrome.release(tab, velocity: velocity) }
+        )
         .allowsHitTesting(false)
       }
     }.onAppear { if owner == tab { chrome?.show(tab, token) } }
@@ -271,7 +590,6 @@ struct MainNavShell: View {
   var body: some View {
     let collapseSearch = layout.collapseTop && !voiceOver
     tabs(collapseSearch: collapseSearch)
-    .piliTabBarMinimize(onScrollDown: layout.collapseBottom && !voiceOver && !chrome.dockExpanded)
     .environment(\.navChrome, chrome)
     .environment(\.usesSystemSearchTab, layout.tabs.contains(.search))
     .environment(\.openPersonalPage, {
@@ -356,7 +674,7 @@ struct MainNavShell: View {
       .environment(\.owningTab, tab)
       .environment(\.collapseHomeSearch, tab == .home && collapseSearch)
       .background {
-        NativeTabReselect(tab: tab) { selected in
+        NativeTabReselect(tab: tab, onTabBarController: { chrome.attach($0) }) { selected in
           if chrome.active == selected { chrome.top() }
         }.frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true)
       }
