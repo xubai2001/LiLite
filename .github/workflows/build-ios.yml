@@ -204,25 +204,40 @@ jobs:
             "- **构建记录**：[Actions #${GITHUB_RUN_ID}](${RUN_URL})" \
             > "$NOTES_FILE"
 
-          git tag -f prerelease "${GITHUB_SHA}"
-          git push -f origin refs/tags/prerelease
-
           if gh release view prerelease -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            # Best-effort tag pointer update: GITHUB_TOKEN cannot move tags across .github/workflows diffs
+            # relative to the default branch, so skip cleanly if blocked and still overwrite the IPA asset.
+            if git tag -f prerelease "${GITHUB_SHA}" && git push -f origin refs/tags/prerelease; then
+              echo "Moved prerelease tag to ${SHORT_SHA}."
+            else
+              echo "Skipping prerelease tag move (workflow-diff guard); overwriting release IPA and notes in place."
+            fi
+
             OLD_ASSETS=$(gh release view prerelease -R "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')
-            for old in $OLD_ASSETS; do
+            while IFS= read -r old; do
+              [ -n "$old" ] || continue
               if [ "$old" != "$ASSET_NAME" ]; then
                 gh release delete-asset prerelease "$old" -R "${GITHUB_REPOSITORY}" --yes || true
               fi
-            done
+            done <<< "$OLD_ASSETS"
+
             gh release upload prerelease "$ASSET_PATH" -R "${GITHUB_REPOSITORY}" --clobber
             gh release edit prerelease -R "${GITHUB_REPOSITORY}" \
               --prerelease \
               --title "LiLite iOS 26 预览版 (prerelease)" \
               --notes-file "$NOTES_FILE"
           else
-            gh release create prerelease "$ASSET_PATH" -R "${GITHUB_REPOSITORY}" \
+            if ! gh release create prerelease "$ASSET_PATH" -R "${GITHUB_REPOSITORY}" \
               --prerelease \
               --target "${GITHUB_SHA}" \
               --title "LiLite iOS 26 预览版 (prerelease)" \
-              --notes-file "$NOTES_FILE"
+              --notes-file "$NOTES_FILE"; then
+              DEFAULT_BRANCH=$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.default_branch')
+              echo "Falling back to creating prerelease tag on default branch (${DEFAULT_BRANCH})..."
+              gh release create prerelease "$ASSET_PATH" -R "${GITHUB_REPOSITORY}" \
+                --prerelease \
+                --target "${DEFAULT_BRANCH}" \
+                --title "LiLite iOS 26 预览版 (prerelease)" \
+                --notes-file "$NOTES_FILE"
+            fi
           fi
