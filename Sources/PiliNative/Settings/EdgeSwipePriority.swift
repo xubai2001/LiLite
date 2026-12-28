@@ -58,9 +58,9 @@ struct LeadingEdgeNavigation: UIViewControllerRepresentable {
       guard visible, driver == nil, let nav = navigationController, nav.viewControllers.count > 1,
         let owner = nav.topViewController, let host = owner.viewIfLoaded,
         view.isDescendant(of: host) else { return }
+      didAttach(nav)
       // A page the system's zoom opened goes back by the zoom's own gestures.
       guard !CardZoom.systemZoom(owner) else { detach(); return }
-      didAttach(nav)
       // One Back swipe per page: a second probe on the same page (a pager's inside a page that
       // has its own) would wait on the first while the first waits on it, and neither would run.
       if let holder = Self.claims.object(forKey: owner), holder !== self, holder.pan != nil { return }
@@ -124,7 +124,9 @@ struct LeadingEdgeNavigation: UIViewControllerRepresentable {
       return atEdge(start, in: host) || !StackBackSwipe.scrollsBack(at: start, in: host, rtl: sign(host) < 0)
     }
     func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+      guard visible, driver == nil, !CardZoom.busy else { return false }
       if other === nav?.interactivePopGestureRecognizer || other === nav?.piliContentPopGesture { return true }
+      if let lp = other as? UILongPressGestureRecognizer, lp.minimumPressDuration >= 0.25 { return false }
       guard let host = owner?.viewIfLoaded, let otherView = other.view else { return false }
       return otherView.isDescendant(of: host)
     }

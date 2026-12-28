@@ -1,6 +1,6 @@
 import Foundation
 
-struct ServiceWatchPoint: Decodable {
+struct ServiceWatchPoint: Decodable, Sendable {
   let last_play_cid: Int64?, last_play_time: Int64?
 }
 struct ArchiveStart {
@@ -29,14 +29,32 @@ struct ArchiveStart {
   }
 }
 @MainActor enum LastArchivePart {
-  struct Mark: Codable { let cid: Int64, date: Date }
+  struct Mark: Codable, Sendable { let cid: Int64, date: Date }
   private static let storage = "play.lastArchiveParts"
-  private static var map: [String: Mark] =
-    UserDefaults.standard.data(forKey: storage).flatMap {
-      try? JSONDecoder().decode([String: Mark].self, from: $0)
-    } ?? [:]
+  private nonisolated static let suiteName = "com.liuliuya.PiliNative.runtime"
+  private static let disk = DispatchQueue(label: "LastArchivePart.disk", qos: .utility)
+  private static var map: [String: Mark] = {
+    let runtime = UserDefaults(suiteName: suiteName)
+    if let data = runtime?.data(forKey: storage),
+      let saved = try? JSONDecoder().decode([String: Mark].self, from: data)
+    {
+      return saved
+    }
+    if let legacy = UserDefaults.standard.data(forKey: storage),
+      let saved = try? JSONDecoder().decode([String: Mark].self, from: legacy)
+    {
+      runtime?.set(legacy, forKey: storage)
+      UserDefaults.standard.removeObject(forKey: storage)
+      return saved
+    }
+    return [:]
+  }()
   static func key(_ bvid: String, uid: String?) -> String { "\(uid ?? "guest"):\(bvid)" }
-  static func forgetStoredParts() { map.removeAll(); UserDefaults.standard.removeObject(forKey:storage) }
+  static func forgetStoredParts() {
+    map.removeAll()
+    UserDefaults.standard.removeObject(forKey: storage)
+    UserDefaults(suiteName: suiteName)?.removeObject(forKey: storage)
+  }
   static func recall(_ key: String) -> Int64? { PlaybackMemory.enabled ? map[key]?.cid : nil }
   static func played(_ key: String, cid: Int64) {
     guard PlaybackMemory.enabled, map[key]?.cid != cid else { return }
@@ -44,8 +62,11 @@ struct ArchiveStart {
     if map.count > 600 {
       for (k, _) in map.sorted(by: { $0.value.date < $1.value.date }).prefix(60) { map[k] = nil }
     }
-    if let data = try? JSONEncoder().encode(map) {
-      UserDefaults.standard.set(data, forKey: storage)
+    let snapshot = map
+    disk.async {
+      if let data = try? JSONEncoder().encode(snapshot) {
+        UserDefaults(suiteName: suiteName)?.set(data, forKey: storage)
+      }
     }
   }
 }

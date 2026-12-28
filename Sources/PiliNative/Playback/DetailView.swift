@@ -606,7 +606,7 @@ struct DetailView: View {
           Discussion(
             oid: aid, type: 1, owner: video.owner?.mid, intro: video.desc, embeddedTitle: "视频",
             readingCount: { n in commentCount = n }, mentionOwnerName: video.owner?.name
-          ).environment(\.replyPlayback, ReplyPlaybackTarget(duration: model.duration, seek: model.seek, model: model))
+          ).environment(\.replyPlayback, ReplyPlaybackTarget(duration: model.duration, seek: { [weak model] in model?.seek($0) }, model: model))
         }.equatable().id(aid)
       } else {
         ContentUnavailableView("未找到评论区", systemImage: "text.bubble")
@@ -624,7 +624,7 @@ struct DetailView: View {
         ScreenResume.video(source.bvid, cid: cid, seconds: model.seconds)
       }
       .linkedDiscussion(oid: detail?.aid ?? detail.flatMap { ArchiveNumber.av($0.bvid) }, type: 1, author: detail?.owner?.mid,
-        playback: ReplyPlaybackTarget(duration: model.duration, seek: model.seek, model: model),
+        playback: ReplyPlaybackTarget(duration: model.duration, seek: { [weak model] in model?.seek($0) }, model: model),
         selectComments:{if showReplies {sideAuthor=nil;panelOverride=true}})
       .task(id: detailRequest) {
         guard loadedDetailRequest != detailRequest || cid == nil else { return }
@@ -656,12 +656,25 @@ struct DetailView: View {
           var remote: ServiceWatchPoint?
           // Like the original, a signed-in account always resumes from the service's progress;
           // the local "记住播放进度" switch only covers what this device stores itself.
-          if pointFromList==nil,startSeconds==nil,let uid,
-             let readCID=requestedCID ?? explicitPage.flatMap({p in parts.first(where:{$0.page==p})?.cid}) ?? first{
-            let api = BiliAPI.shared
-            if let q = try? await api.sign(["bvid":v.bvid,"cid":String(readCID)]) {
-              remote = try? await api.read(
-                "/x/player/wbi/v2", q, expectedAccount: uid, as: ServiceWatchPoint.self)
+          // Cap this optional lookup so a slow/stalled /x/player/wbi/v2 response never delays opening the video.
+          if pointFromList == nil, startSeconds == nil, let uid,
+            let readCID = requestedCID ?? explicitPage.flatMap({ p in parts.first(where: { $0.page == p })?.cid }) ?? first
+          {
+            let bvid = v.bvid
+            remote = await withTaskGroup(of: ServiceWatchPoint?.self) { group in
+              group.addTask {
+                let api = BiliAPI.shared
+                guard let q = try? await api.sign(["bvid": bvid, "cid": String(readCID)]) else { return nil }
+                return try? await api.read(
+                  "/x/player/wbi/v2", q, expectedAccount: uid, as: ServiceWatchPoint.self)
+              }
+              group.addTask {
+                try? await Task.sleep(for: .milliseconds(1200))
+                return nil
+              }
+              let firstResult = await group.next() ?? nil
+              group.cancelAll()
+              return firstResult
             }
           }
           try Task.checkCancellation()
@@ -885,7 +898,7 @@ struct DetailView: View {
       cid: cid,
       model: model,
       accountID: accounts.state.active,
-      seek: { model.seek($0) },
+      seek: { [weak model] in model?.seek($0) },
       setFullscreen: { on in theater = on },
       isFullscreen: { theater },
       reload: { retryPlayback += 1 },

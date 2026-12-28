@@ -1,6 +1,7 @@
 import Foundation
 import ImageIO
 import SwiftUI
+import UIKit
 
 actor ArtworkStore {
   static let shared = ArtworkStore()
@@ -32,7 +33,51 @@ actor ArtworkStore {
   // NSCache synchronizes access; read warm images before a lazy row's first frame.
   private final class Memory: @unchecked Sendable {
     let decoded = NSCache<NSString, CachedImage>()
+    init() {
+      NotificationCenter.default.addObserver(
+        forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil
+      ) { [weak self] _ in
+        self?.decoded.removeAllObjects()
+      }
+    }
   }
+  private actor DecodeLimiter {
+    private let limit: Int
+    private var active = 0
+    private var waiters: [(id: UUID, cont: CheckedContinuation<Void, Error>)] = []
+    init(_ limit: Int) { self.limit = max(1, limit) }
+    func acquire() async throws {
+      try Task.checkCancellation()
+      if active < limit {
+        active += 1
+        return
+      }
+      let id = UUID()
+      try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+          if Task.isCancelled {
+            cont.resume(throwing: CancellationError())
+          } else {
+            waiters.append((id, cont))
+          }
+        }
+      } onCancel: {
+        Task { await self.cancel(id) }
+      }
+    }
+    private func cancel(_ id: UUID) {
+      guard let idx = waiters.firstIndex(where: { $0.id == id }) else { return }
+      waiters.remove(at: idx).cont.resume(throwing: CancellationError())
+    }
+    func release() {
+      if !waiters.isEmpty {
+        waiters.removeFirst().cont.resume()
+      } else {
+        active = max(0, active - 1)
+      }
+    }
+  }
+  private static let decodeLimiter = DecodeLimiter(6)
   private static let memory = Memory()
   private var decoded: NSCache<NSString, CachedImage> { Self.memory.decoded }
   private struct Key: Hashable {
@@ -85,8 +130,8 @@ actor ArtworkStore {
   private init() {
     let limit = Self.limit()
     configured = limit
-    Self.memory.decoded.totalCostLimit = min(48 * Self.mib, limit)
-    Self.memory.decoded.countLimit = 192
+    Self.memory.decoded.totalCostLimit = min(160 * Self.mib, limit)
+    Self.memory.decoded.countLimit = 400
   }
   private func syncLimit() {
     let setting = APIProxy.current()
@@ -102,7 +147,7 @@ actor ArtworkStore {
     configured = bytes
     cache.diskCapacity = bytes
     cache.memoryCapacity = min(16 * Self.mib, bytes)
-    decoded.totalCostLimit = min(48 * Self.mib, bytes)
+    decoded.totalCostLimit = min(160 * Self.mib, bytes)
     if bytes == 0 { clear() }
   }
   func usage() -> (disk: Int, memory: Int) {
@@ -160,7 +205,7 @@ actor ArtworkStore {
             let entry = CachedImage(result.image, cost: result.cost)
             decoded.setObject(entry, forKey: key.cacheKey, cost: result.cost)
             cachedImages[key] = WeakImage(entry)
-            if cachedImages.count > 384 { cachedImages = cachedImages.filter { $0.value.value != nil } }
+            if cachedImages.count > 640 { cachedImages = cachedImages.filter { $0.value.value != nil } }
           }
           flights[key] = nil
         }
@@ -186,6 +231,9 @@ actor ArtworkStore {
     req.httpShouldHandleCookies = false
     req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
     let (data, http) = try await connection.transfer.read(req, from: connection.session, limit: maximum)
+    try Task.checkCancellation()
+    try await decodeLimiter.acquire()
+    defer { Task { await decodeLimiter.release() } }
     try Task.checkCancellation()
     guard let source = CGImageSourceCreateWithData(data as CFData, nil),
       let image = CGImageSourceCreateThumbnailAtIndex(
@@ -255,6 +303,28 @@ actor ArtworkPrefetch {
   }
 }
 
+/// Preserves the primary content's exact sizing while measuring a sibling probe clamped to the
+/// parent's proposed container bounds. Without this, `.scaledToFill()` inside `.overlay { ... }.clipped()`
+/// overflows one axis after the image arrives, triggering a second higher-bucket decode + fade.
+private struct ArtworkProposedProbeLayout: Layout {
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    subviews.first?.sizeThatFits(proposal) ?? .zero
+  }
+  func placeSubviews(
+    in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+  ) {
+    guard let first = subviews.first else { return }
+    let center = CGPoint(x: bounds.midX, y: bounds.midY)
+    first.place(at: center, anchor: .center, proposal: proposal)
+    guard subviews.count > 1 else { return }
+    let w = proposal.width.flatMap { $0.isFinite ? min($0, bounds.width) : nil } ?? bounds.width
+    let h = proposal.height.flatMap { $0.isFinite ? min($0, bounds.height) : nil } ?? bounds.height
+    subviews[1].place(
+      at: center, anchor: .center,
+      proposal: ProposedViewSize(width: max(0, w), height: max(0, h)))
+  }
+}
+
 struct RemoteArtwork<Content: View>: View {
   let url: URL?, content: (AsyncImagePhase) -> Content
   @Environment(\.displayScale) private var displayScale
@@ -280,16 +350,21 @@ struct RemoteArtwork<Content: View>: View {
     let current = delivered == url ? phase : .empty
     let cached = current.image == nil
       ? (load.held(url) ?? ArtworkStore.cachedImage(url, pixels: load.pixels ?? 384)) : nil
-    content(cached.map { .success(Image(uiImage: $0)) } ?? current)
-      .onGeometryChange(for: Int.self) { geometry in
-        ArtworkCacheRules.pixels(width: geometry.size.width, height: geometry.size.height, scale: displayScale)
-      } action: { pixels in
-        load.pixels = pixels
-        start()
-      }
-      .onChange(of: url) { _, _ in start() }
-      .onAppear { start() }
-      .onDisappear { load.cancel() }
+    ArtworkProposedProbeLayout {
+      content(cached.map { .success(Image(uiImage: $0)) } ?? current)
+      Color.clear
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .onGeometryChange(for: Int.self) { geometry in
+          ArtworkCacheRules.pixels(width: geometry.size.width, height: geometry.size.height, scale: displayScale)
+        } action: { pixels in
+          load.pixels = pixels
+          start()
+        }
+    }
+    .onChange(of: url) { _, _ in start() }
+    .onAppear { start() }
+    .onDisappear { load.cancel() }
   }
   /// Shows the best cached size at once and otherwise loads it; writes state only when what is
   /// drawn changes (a warm image the body already picked needs no second render).

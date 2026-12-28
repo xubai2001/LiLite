@@ -6,6 +6,22 @@ int pili_mpv_command(mpv_handle *mpv, const char *const *args) {
     return mpv_command(mpv, (const char **)args);
 }
 
+int pili_mpv_command_async(mpv_handle *mpv, uint64_t userdata, const char *const *args) {
+    return mpv_command_async(mpv, userdata, (const char **)args);
+}
+
+int pili_mpv_set_property_async(mpv_handle *mpv, const char *name, const char *value) {
+    const char *val = value ? value : "";
+    return mpv_set_property_async(mpv, 0, name, MPV_FORMAT_STRING, (void *)&val);
+}
+
+void pili_mpv_abort_playback(mpv_handle *mpv) {
+    if (!mpv) return;
+    const char *args[] = {"stop", NULL};
+    mpv_command_async(mpv, 0, args);
+    mpv_wakeup(mpv);
+}
+
 int pili_mpv_load(mpv_handle *mpv, const char *url, const char *audio, const char *referer,
                   const char *agent, double start, int paused) {
     int r = mpv_set_property_string(mpv, "referrer", referer);
@@ -22,7 +38,7 @@ int pili_mpv_load(mpv_handle *mpv, const char *url, const char *audio, const cha
     char options[128];
     snprintf(options, sizeof(options), "start=%.6f", start > 0 ? start : 0);
     const char *args[] = {"loadfile", url, "replace", "-1", options, NULL};
-    return mpv_command(mpv, args);
+    return mpv_command_async(mpv, 0, args);
 }
 
 static void *get_proc(void *unused, const char *name) { return dlsym(RTLD_DEFAULT, name); }
@@ -87,16 +103,16 @@ void pili_mpv_skip_render(mpv_render_context *context) {
     mpv_render_context_render(context, params);
 }
 int pili_mpv_rebind_video(mpv_handle *mpv, const char *hardware, int enabled, double position) {
-    int result = mpv_set_property_string(mpv, "hwdec", hardware);
+    int result = pili_mpv_set_property_async(mpv, "hwdec", hardware);
     if (result < 0) return result;
-    result = mpv_set_property_string(mpv, "vid", "no");
+    result = pili_mpv_set_property_async(mpv, "vid", "no");
     if (result < 0 || !enabled) return result;
-    result = mpv_set_property_string(mpv, "vid", "auto");
+    result = pili_mpv_set_property_async(mpv, "vid", "auto");
     if (result < 0 || position < 0) return result;
-    // Re-selection can use the audio decoder's buffered PTS. Seek to the playback
-    // clock to keep the video and separate audio tracks aligned after the handoff.
+    // Re-selection can use the audio decoder's buffered PTS. Seek asynchronously to the
+    // playback clock to keep video and separate audio aligned without freezing on 4K GOPs.
     char target[64];
     snprintf(target, sizeof(target), "%.6f", position);
-    const char *args[] = {"seek", target, "absolute+exact", NULL};
-    return mpv_command(mpv, args);
+    const char *args[] = {"seek", target, "absolute", NULL};
+    return mpv_command_async(mpv, 0, args);
 }

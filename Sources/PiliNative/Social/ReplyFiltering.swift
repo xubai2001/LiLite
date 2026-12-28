@@ -1,14 +1,23 @@
 import Foundation
 
-struct ReplyFilterRules: Codable, Equatable {
+struct ReplyFilterRules: Codable, Equatable, Sendable {
   static let key = "reply.filters.v1"
+  private static let cache = DecodedSettingCache<ReplyFilterRules>()
   var mentionsOnly = false, goods = false, duplicateIntro = false
   var threshold: Int? = nil
   var pattern = ""
   var lines = 6
   static func current(_ d: UserDefaults = .standard) -> Self {
-    guard let bytes = d.data(forKey: key),
-      let rules = try? JSONDecoder().decode(Self.self, from: bytes),
+    guard let bytes = d.data(forKey: key) else { return .init() }
+    if d === UserDefaults.standard {
+      return cache.value(for: bytes) { raw in
+        guard let rules = try? JSONDecoder().decode(Self.self, from: raw),
+          (try? rules.validate()) != nil
+        else { return .init() }
+        return rules
+      }
+    }
+    guard let rules = try? JSONDecoder().decode(Self.self, from: bytes),
       (try? rules.validate()) != nil
     else { return .init() }
     return rules
@@ -31,15 +40,30 @@ struct ReplyFilterRules: Codable, Equatable {
 }
 
 struct ReplyFilter {
+  private static let regexLock = NSLock()
+  nonisolated(unsafe) private static var cachedRegex: (pattern: String, expr: NSRegularExpression?)?
   let rules: ReplyFilterRules, blocked: Set<Int64>, intro: String?
   private let regex: NSRegularExpression?
   init(rules: ReplyFilterRules, blocked: Set<Int64>, intro: String?) {
     self.rules = rules
     self.blocked = blocked
     self.intro = intro?.trimmingCharacters(in: .whitespacesAndNewlines)
-    regex =
-      rules.pattern.isEmpty
-      ? nil : try? NSRegularExpression(pattern: rules.pattern, options: .caseInsensitive)
+    if rules.pattern.isEmpty {
+      regex = nil
+    } else {
+      let pat = rules.pattern
+      let hit: (Bool, NSRegularExpression?) = Self.regexLock.withLock {
+        if let c = Self.cachedRegex, c.pattern == pat { return (true, c.expr) }
+        return (false, nil)
+      }
+      if hit.0 {
+        regex = hit.1
+      } else {
+        let compiled = try? NSRegularExpression(pattern: pat, options: .caseInsensitive)
+        Self.regexLock.withLock { Self.cachedRegex = (pat, compiled) }
+        regex = compiled
+      }
+    }
   }
   func hides(
     author: Int64?, body: String, mentions: Set<String>, hasMedia: Bool, hasGoods: Bool,

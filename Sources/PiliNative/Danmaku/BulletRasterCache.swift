@@ -53,17 +53,28 @@ final class BulletRasterCache: @unchecked Sendable {
     let format = UIGraphicsImageRendererFormat()
     format.scale = scale; format.opaque = false; format.preferredRange = .standard
     let origin = CGPoint(x: inset, y: inset)
-    let black = NSMutableAttributedString(attributedString: text)
-    black.addAttribute(.foregroundColor, value: UIColor.black, range: NSRange(location: 0, length: black.length))
     let color = UIColor(red: Double(spec.rgb >> 16 & 255) / 255, green: Double(spec.rgb >> 8 & 255) / 255, blue: Double(spec.rgb & 255) / 255, alpha: 1)
+    let stroked: NSMutableAttributedString?
+    if spec.stroke > 0 && !spec.shadow {
+      let outline = NSMutableAttributedString(attributedString: text)
+      let strokePct = min(35.0, max(1.0, (spec.stroke / max(1.0, spec.point)) * 100.0))
+      let full = NSRange(location: 0, length: outline.length)
+      outline.addAttributes([
+        .strokeColor: UIColor.black,
+        .strokeWidth: strokePct,
+      ], range: full)
+      stroked = outline
+    } else {
+      stroked = nil
+    }
     text.addAttribute(.foregroundColor, value: color, range: NSRange(location: 0, length: text.length))
     let image = UIGraphicsImageRenderer(size: size, format: format).image { context in
       let cg = context.cgContext
-      if spec.stroke > 0 && !spec.shadow {
+      if let stroked {
+        cg.setLineJoin(.round)
+        cg.setLineCap(.round)
         if spec.gradient { cg.beginTransparencyLayer(auxiliaryInfo: nil) }
-        for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (-0.707, -0.707), (0.707, -0.707), (-0.707, 0.707), (0.707, 0.707)] {
-          black.draw(at: CGPoint(x: origin.x + dx * spec.stroke / 2, y: origin.y + dy * spec.stroke / 2))
-        }
+        stroked.draw(at: origin)
         if spec.gradient {
           cg.setBlendMode(.sourceIn)
           if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [UIColor(red: 242/255, green: 80/255, blue: 158/255, alpha: 1).cgColor, UIColor(red: 48/255, green: 139/255, blue: 205/255, alpha: 1).cgColor] as CFArray, locations: [0, 1]) {

@@ -4,15 +4,15 @@ enum MediaBufferPolicy {
   static let vodKey = "play.bufferMB", liveKey = "live.bufferMB", mib = 1024 * 1024
   static let maxSetting = 512.0
   static func capacity(live: Bool, vod: Double, override: Double, physical: UInt64) -> Int {
-    let v = vod.isFinite && vod >= 0 ? min(maxSetting, vod) : 4
-    let mb = live ? (override.isFinite && override > 0 ? min(override, maxSetting) : v * 2) : v
+    let v = vod.isFinite && vod >= 0 ? min(maxSetting, vod) : 24
+    let mb = live ? (override.isFinite && override > 0 ? min(override, maxSetting) : min(maxSetting, max(16, v))) : v
     // Per direction; reserve headroom for the decoder, UIKit and simultaneous A/V requests.
-    let ceiling = Int(min(UInt64(128 * mib), max(UInt64(8 * mib), physical / 48)))
+    let ceiling = Int(min(UInt64(128 * mib), max(UInt64(24 * mib), physical / 32)))
     return min(ceiling, Int((mb * Double(mib)).rounded()))
   }
   static func current(live: Bool, defaults: UserDefaults = .standard) -> Int {
     capacity(
-      live: live, vod: defaults.object(forKey: vodKey) as? Double ?? 4,
+      live: live, vod: defaults.object(forKey: vodKey) as? Double ?? 24,
       override: defaults.object(forKey: liveKey) as? Double ?? 0,
       physical: ProcessInfo.processInfo.physicalMemory)
   }

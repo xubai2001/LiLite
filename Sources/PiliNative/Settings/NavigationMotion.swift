@@ -154,18 +154,18 @@ private let debugAnimationSpeed = ProcessInfo.processInfo.environment["PILI_ANIM
       for cell in list.visibleCells {
         let id = ObjectIdentifier(cell)
         let wasMarked = cell.isHighlighted || cell.isSelected || touched.contains(id)
-        if wasMarked { touched.insert(id) }
-        if cell.isHighlighted { cell.isHighlighted = false }
-        if cell.isSelected { cell.isSelected = false }
-        cell.setNeedsUpdateConfiguration()
-        cell.setNeedsLayout()
-        cell.layoutIfNeeded()
         if wasMarked {
+          touched.insert(id)
+          if cell.isHighlighted { cell.isHighlighted = false }
+          if cell.isSelected { cell.isSelected = false }
+          cell.setNeedsUpdateConfiguration()
+          cell.setNeedsLayout()
+          cell.layoutIfNeeded()
           stripLayerAnimations(cell)
         } else {
           // Even if UIKit already flipped isSelected back to false (or deselected while offscreen),
           // iOS 26 Liquid Glass cells can hold an in-flight HDR highlight on background/chrome subviews.
-          cell.layer.removeAllAnimations()
+          if cell.layer.animationKeys()?.isEmpty == false { cell.layer.removeAllAnimations() }
           for sub in cell.subviews where sub !== cell.contentView {
             stripLayerAnimations(sub)
           }
@@ -180,16 +180,16 @@ private let debugAnimationSpeed = ProcessInfo.processInfo.environment["PILI_ANIM
       for cell in table.visibleCells {
         let id = ObjectIdentifier(cell)
         let wasMarked = cell.isHighlighted || cell.isSelected || touched.contains(id)
-        if wasMarked { touched.insert(id) }
-        if cell.isHighlighted { cell.isHighlighted = false }
-        if cell.isSelected { cell.isSelected = false }
-        cell.setNeedsUpdateConfiguration()
-        cell.setNeedsLayout()
-        cell.layoutIfNeeded()
         if wasMarked {
+          touched.insert(id)
+          if cell.isHighlighted { cell.isHighlighted = false }
+          if cell.isSelected { cell.isSelected = false }
+          cell.setNeedsUpdateConfiguration()
+          cell.setNeedsLayout()
+          cell.layoutIfNeeded()
           stripLayerAnimations(cell)
         } else {
-          cell.layer.removeAllAnimations()
+          if cell.layer.animationKeys()?.isEmpty == false { cell.layer.removeAllAnimations() }
           for sub in cell.subviews where sub !== cell.contentView {
             stripLayerAnimations(sub)
           }
@@ -227,10 +227,7 @@ private let debugAnimationSpeed = ProcessInfo.processInfo.environment["PILI_ANIM
     DispatchQueue.main.async { [weak page] in
       clearImmediately(in: page, extraMarked: tracked)
     }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak page] in
-      clearImmediately(in: page, extraMarked: tracked)
-    }
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { [weak page] in
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { [weak page] in
       clearImmediately(in: page, extraMarked: tracked)
     }
   }

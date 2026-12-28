@@ -156,6 +156,7 @@ struct FeedPeoplePanel: View {
 struct FeedPanelHost<Panel: View, Content: View>: View {
   @AppStorage(InterfaceInteraction.horizontal) private var threshold = 24.0
   let position: FeedPanelPosition
+  var embedTopPanelInContent = false
   @Binding var shown: Bool
   @ViewBuilder let panel: () -> Panel
   @ViewBuilder let content: () -> Content
@@ -163,14 +164,17 @@ struct FeedPanelHost<Panel: View, Content: View>: View {
   @ScaledMetric(relativeTo: .caption) private var topRailHeight: CGFloat = 88
   @ScaledMetric(relativeTo: .caption) private var sideRailWidth: CGFloat = 68
   var body: some View {
-    GeometryReader { geometry in
-      if position == .top {
-        VStack(spacing: 0) {
-          panel().frame(height: topRailHeight)
-          Divider()
-          content()
-        }
-      } else if position.drawer {
+    if position == .top && embedTopPanelInContent {
+      content()
+    } else {
+      GeometryReader { geometry in
+        if position == .top {
+          VStack(spacing: 0) {
+            panel().frame(height: topRailHeight)
+            Divider()
+            content()
+          }
+        } else if position.drawer {
         ZStack(alignment: position.leading ? .leading : .trailing) {
           content().accessibilityHidden(shown).allowsHitTesting(!shown)
           if shown {
@@ -209,8 +213,9 @@ struct FeedPanelHost<Panel: View, Content: View>: View {
             panel().frame(width: sideRailWidth)
           }
         }
-      }
-    }.animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: shown)
+        }
+      }.animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: shown)
+    }
   }
   private func close() { setShown(false) }
   private func setShown(_ value: Bool) { shown = value }

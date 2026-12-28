@@ -384,7 +384,7 @@ private struct HomeAvatarItem: View {
     if let openProfile {
       let avatar = accounts.state.active.flatMap { profiles.profiles[$0]?.face }.flatMap(httpsURL)
       let incognito = accounts.state.active != nil && accounts.state.owner(.role(.heartbeat)) == nil
-      Button(action: openProfile) {
+      Button { openProfile() } label: {
         SiteThumbnail(url: avatar) { $0.resizable().scaledToFill() } placeholder: {
           Image(systemName: "person.crop.circle.fill").resizable().foregroundStyle(.secondary)
         }

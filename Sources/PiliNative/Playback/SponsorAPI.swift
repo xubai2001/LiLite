@@ -70,15 +70,11 @@ struct SponsorAPI {
     let delegate = try PrivateServiceDelegate(service:.sponsor,url:base,denyRedirect:false)
     let session = URLSession(configuration:config,delegate:delegate,delegateQueue:nil)
     defer { session.invalidateAndCancel() }
-    let (stream, resp) = try await session.bytes(for: r)
+    let (data, resp) = try await session.data(for: r)
     guard let http = resp as? HTTPURLResponse else { throw ServiceError("空降助手响应无效") }
     if http.statusCode == 404 && method == "GET" && ["skipSegments","portVideo"].contains(path) { return (404, Data()) }
     guard http.statusCode == 200 else { throw ServiceError("空降助手请求失败（\(http.statusCode)）") }
-    var data = Data()
-    for try await b in stream {
-      guard data.count < 2 * 1024 * 1024 else { throw ServiceError("空降助手响应过大") }
-      data.append(b)
-    }
+    guard data.count <= 2 * 1024 * 1024 else { throw ServiceError("空降助手响应过大") }
     return (http.statusCode, data)
   }
   func segments(_ bvid: String, _ cid: Int64) async throws -> [SponsorSegment] {

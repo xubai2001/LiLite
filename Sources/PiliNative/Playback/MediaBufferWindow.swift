@@ -128,6 +128,10 @@ actor MediaBufferWindow {
   private func cancelForecast(_ lane: Int) {
     forecasts.removeValue(forKey: lane)?.task.cancel()
   }
+  func cancelAllForecasts() {
+    forecasts.values.forEach { $0.task.cancel() }
+    forecasts.removeAll()
+  }
   private func forecast(_ lane: Int, from start: Int64, mediaEnd: Int64, fetch: @escaping Fetch) {
     let share = cap / max(1, lanes.count)
     guard !stopped, share > 0, start <= mediaEnd,

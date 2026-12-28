@@ -26,16 +26,12 @@ private final class TimelineHTTP: @unchecked Sendable {
     r.httpShouldHandleCookies = false
     r.setValue(ref, forHTTPHeaderField: "Referer")
     r.setValue("https://www.bilibili.com", forHTTPHeaderField: "Origin")
-    let (stream, resp) = try await session.bytes(for: r)
-    guard (resp as? HTTPURLResponse)?.statusCode == 200, resp.expectedContentLength <= limit else {
+    let (data, resp) = try await session.data(for: r)
+    guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
       throw ServiceError("未能取得视频预览")
     }
-    var result = Data()
-    for try await b in stream {
-      guard result.count < limit else { throw ServiceError("视频预览过大") }
-      result.append(b)
-    }
-    return result
+    guard data.count <= limit else { throw ServiceError("视频预览过大") }
+    return data
   }
 }
 extension TimelineSource {

@@ -1,5 +1,6 @@
 import AVFoundation
 import SwiftUI
+import UIKit
 
 struct PlayerGestures: View {
   @ObservedObject var model: PlayerModel
@@ -71,6 +72,7 @@ private struct GestureCanvas:View{
   @State private var clear: Task<Void, Never>?
   /// Hides the level shown for the volume buttons.
   @State private var levelFade: Task<Void, Never>?
+  @GestureState private var dragActive = false
   var body: some View {
     GeometryReader { g in
       ZStack {
@@ -117,83 +119,85 @@ private struct GestureCanvas:View{
             }
           )
           .simultaneousGesture(
-            DragGesture(minimumDistance: 1).onChanged { v in
-              guard model.ready else { return }
-              guard viewportTouch?.acceptsPan != false else {
-                start = nil; axis = nil
-                scrub = nil
-                feedback = nil
-                return
-              }
-              // Holding for double speed owns the touch until the finger lifts: moving it while
-              // held never turns into a seek, as in the official client.
-              if boost {
-                if start != nil || axis != nil { start = nil; axis = nil; scrub = nil; levelTracker = nil; level = nil }
-                return
-              }
-              let dx = v.translation.width, dy = v.translation.height
-              if axis == nil {
-                // A resting finger trembles a few points: the direction is only read once it has
-                // really moved.
-                guard hypot(dx, dy) >= PlayerSlide.decisionDistance else { return }
-                axis = PlayerSlide.axis(dx: dx, dy: dy, x: v.startLocation.x, width: g.size.width, levels: slide, screen: screenSwipe)
-              }
-              guard let axis else { return }
-              if start == nil {
-                switchedScreen = false
-                start = model.seconds; clear?.cancel(); levelFade?.cancel()
-                switch axis {
-                case .brightness: levelTracker = .init(start: WindowMetrics.brightness, brightness: true)
-                // The device's volume, as the official client's slide sets it.
-                case .volume: levelTracker = .init(start: PlayerVolume.current(model.player), brightness: false)
-                default: levelTracker = nil
+            DragGesture(minimumDistance: 1)
+              .updating($dragActive) { _, active, _ in active = true }
+              .onChanged { v in
+                guard model.ready else { return }
+                guard viewportTouch?.acceptsPan != false else {
+                  start = nil; axis = nil
+                  scrub = nil
+                  feedback = nil
+                  return
                 }
-              }
-              switch axis {
-              case .seek:
-                if PlayerSlide.cancelsSeek(v.location, size: g.size) {
-                  scrub = nil; feedback = "松开手指，取消进退"
-                } else {
-                  let t = target(dx, width: g.size.width)
-                  scrub = t; feedback = nil
-                  if model.duration > 0 {
-                    detents.move(t / model.duration, origin: (start ?? t) / model.duration)
+                // Holding for double speed owns the touch until the finger lifts: moving it while
+                // held never turns into a seek, as in the official client.
+                if boost {
+                  if start != nil || axis != nil { start = nil; axis = nil; scrub = nil; levelTracker = nil; level = nil }
+                  return
+                }
+                let dx = v.translation.width, dy = v.translation.height
+                if axis == nil {
+                  // A resting finger trembles a few points: the direction is only read once it has
+                  // really moved.
+                  guard hypot(dx, dy) >= PlayerSlide.decisionDistance else { return }
+                  axis = PlayerSlide.axis(dx: dx, dy: dy, x: v.startLocation.x, width: g.size.width, levels: slide, screen: screenSwipe)
+                }
+                guard let axis else { return }
+                if start == nil {
+                  switchedScreen = false
+                  start = model.seconds; clear?.cancel(); levelFade?.cancel()
+                  switch axis {
+                  case .brightness: levelTracker = .init(start: WindowMetrics.brightness, brightness: true)
+                  // The device's volume, as the official client's slide sets it.
+                  case .volume: levelTracker = .init(start: PlayerVolume.current(model.player), brightness: false)
+                  default: levelTracker = nil
                   }
                 }
-              case .fullscreen:
-                scrub = nil; feedback = nil
-                if !switchedScreen, FullscreenMode.swipe(fullscreen: fullscreen, reverse: reverseSwipe,
-                  x: v.startLocation.x, width: g.size.width, dx: dx, dy: dy) {
-                  switchedScreen = true; TouchFeedback.light(); enterTheater?()
+                switch axis {
+                case .seek:
+                  if PlayerSlide.cancelsSeek(v.location, size: g.size) {
+                    scrub = nil; feedback = "松开手指，取消进退"
+                  } else {
+                    let t = target(dx, width: g.size.width)
+                    scrub = t; feedback = nil
+                    if model.duration > 0 {
+                      detents.move(t / model.duration, origin: (start ?? t) / model.duration)
+                    }
+                  }
+                case .fullscreen:
+                  scrub = nil; feedback = nil
+                  if !switchedScreen, FullscreenMode.swipe(fullscreen: fullscreen, reverse: reverseSwipe,
+                    x: v.startLocation.x, width: g.size.width, dx: dx, dy: dy) {
+                    switchedScreen = true; TouchFeedback.light(); enterTheater?()
+                  }
+                case .brightness:
+                  guard let n = levelTracker?.level(-dy / max(1, g.size.height)) else { break }
+                  WindowMetrics.brightness = n
+                  level = (PlayerLevelPill.brightnessSymbol(n), Int((n * 100).rounded()))
+                  detents.move(n)
+                case .volume:
+                  guard let n = levelTracker?.level(-dy / max(1, g.size.height)) else { break }
+                  let set = PlayerVolume.set(n, on: model.player)
+                  level = (PlayerLevelPill.volumeSymbol(set), Int((set * 100).rounded()))
+                  detents.move(set)
                 }
-              case .brightness:
-                guard let n = levelTracker?.level(-dy / max(1, g.size.height)) else { break }
-                WindowMetrics.brightness = n
-                level = (PlayerLevelPill.brightnessSymbol(n), Int((n * 100).rounded()))
-                detents.move(n)
-              case .volume:
-                guard let n = levelTracker?.level(-dy / max(1, g.size.height)) else { break }
-                let set = PlayerVolume.set(n, on: model.player)
-                level = (PlayerLevelPill.volumeSymbol(set), Int((set * 100).rounded()))
-                detents.move(set)
-              }
-            }.onEnded { v in
-              guard viewportTouch?.acceptsPan != false else {
-                start = nil; axis = nil
+              }.onEnded { v in
+                guard viewportTouch?.acceptsPan != false else {
+                  start = nil; axis = nil
+                  scrub = nil
+                  hint(nil)
+                  return
+                }
+                if start != nil, axis == .seek, !PlayerSlide.cancelsSeek(v.location, size: g.size) {
+                  TouchFeedback.light()
+                  model.seek(target(v.translation.width, width: g.size.width))
+                }
+                start = nil; axis = nil; levelTracker = nil; switchedScreen = false
                 scrub = nil
+                level = nil
+                detents.finish()
                 hint(nil)
-                return
-              }
-              if start != nil, axis == .seek, !PlayerSlide.cancelsSeek(v.location, size: g.size) {
-                TouchFeedback.light()
-                model.seek(target(v.translation.width, width: g.size.width))
-              }
-              start = nil; axis = nil; levelTracker = nil
-              scrub = nil
-              level = nil
-              detents.finish()
-              hint(nil)
-            })
+              })
         if burst != 0 {
           // More taps on the same half keep adding to the jump.
           HStack(spacing: 0) {
@@ -236,7 +240,14 @@ private struct GestureCanvas:View{
         .animation(.easeOut(duration: 0.18), value: feedback)
       }
     }.accessibilityHidden(true).onChange(of: scrub) { _, t in viewportTouch?.horizontalSeek = t }
+      .onChange(of: dragActive) { _, active in
+        if !active && (start != nil || axis != nil || scrub != nil || level != nil || levelTracker != nil) {
+          cancel()
+        }
+      }
       .onChange(of:scene){_,state in if state != .active{cancel()}}
+      .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in cancel() }
+      .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in cancel() }
       .onReceive(model.player.itemPublisher.dropFirst()){_ in cancel()}
       // The volume buttons, while the player keeps the system's HUD away: its own level, briefly.
       .onReceive(SystemVolume.shared.external) { value in
@@ -251,7 +262,26 @@ private struct GestureCanvas:View{
       .background { SystemVolumeAnchor().frame(width: 0, height: 0) }
       .onDisappear{cancel()}
   }
-  private func cancel(){detents.finish();level=nil;levelFade?.cancel();viewportTouch?.horizontalSeek=nil;clear?.cancel();burstEnd?.cancel();echoEnd?.cancel();echo=nil;burst=0;start=nil;axis=nil;scrub=nil;feedback=nil;endBoost()}
+  private func cancel(){
+    detents.finish()
+    level = nil
+    levelTracker = nil
+    levelFade?.cancel()
+    switchedScreen = false
+    viewportTouch?.pinching = false
+    viewportTouch?.ignorePanBefore = 0
+    viewportTouch?.horizontalSeek = nil
+    clear?.cancel()
+    burstEnd?.cancel()
+    echoEnd?.cancel()
+    echo = nil
+    burst = 0
+    start = nil
+    axis = nil
+    scrub = nil
+    feedback = nil
+    endBoost()
+  }
   private func accumulate(_ delta: Double) {
     guard let item = model.player.playbackItem, model.ready, delta.isFinite, delta != 0 else { return }
     burstEnd?.cancel()

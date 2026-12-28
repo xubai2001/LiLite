@@ -11,8 +11,10 @@ final class PlayerModel: ObservableObject {
   private var recalls: AnyCancellable?, soundUpdates: AnyCancellable?
   private var clockModeUpdates: AnyCancellable?
   private var soundTask: Task<Void, Never>?, progressiveVolume: AudioMeasurements?
+  private static let audioSessionQueue = DispatchQueue(label: "pilinative.player.audioSession", qos: .userInitiated)
   private let systemMedia = SystemMediaControls()
-  private let player = AVPlayer()
+  private let avPlayer: AVPlayer?
+  private var player: AVPlayer { avPlayer! }
   let engine: any PlaybackEngine
   let timeline = TimelineState()
   private let history = CloudWatchProgress()
@@ -56,12 +58,14 @@ final class PlayerModel: ObservableObject {
     set {
       if newValue.isFinite && newValue > 0 {
         engine.defaultRate = newValue
-        if engine.engineKind == .avplayer, let item = player.currentItem { VideoTransport.prepare(player, item) }
+        if let avPlayer, let item = avPlayer.currentItem { VideoTransport.prepare(avPlayer, item) }
       }
     }
   }
   init() {
-    engine = PlaybackEngineKind.selected == .mpv ? MPVPlayer() : player
+    let av = PlaybackEngineKind.selected == .mpv ? nil : AVPlayer()
+    avPlayer = av
+    engine = av ?? MPVPlayer()
     captionChange=captions.objectWillChange.sink{[weak self] _ in
       self?.lastCaptionSpan = nil
       self?.objectWillChange.send()
@@ -105,7 +109,7 @@ final class PlayerModel: ObservableObject {
       mpv.refreshSound(dash?.volume ?? progressiveVolume ?? legacyPlan?.body.volume)
       return
     }
-    guard player.currentItem != nil else { return }
+    guard let avPlayer, avPlayer.currentItem != nil else { return }
     soundTask?.cancel()
     let generation = generation
     soundTask = Task {
@@ -553,8 +557,9 @@ final class PlayerModel: ObservableObject {
         }
       }
     }
-    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-
+    Self.audioSessionQueue.async {
+      try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+    }
   }
   private func open(
     _ url: URL, owner: String, indexed: Bool = false, routes: [NativeVideoRoute]? = nil,
@@ -1280,7 +1285,8 @@ final class PlayerModel: ObservableObject {
     loadBullets(at: t)
     history.seeked(t)
     wantsStart = true; bridge?.seek(to: t); legacyBridge?.seek(to: t)
-    let ok = await engine.seek(to: CMTime(seconds: t, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+    let tol = CMTime(seconds: 0.25, preferredTimescale: 600)
+    let ok = await engine.seek(to: CMTime(seconds: t, preferredTimescale: 600), toleranceBefore: tol, toleranceAfter: tol)
     guard ok, !Task.isCancelled, itemStamp == stamp, pendingSeek == request, wantsStart, engine.playbackItem === item else { return }
     seconds = t
     ListenQueue.shared.stop()
@@ -1294,7 +1300,8 @@ final class PlayerModel: ObservableObject {
     history.seeked(t)
     bridge?.seek(to: t)
     legacyBridge?.seek(to: t)
-    engine.seek(to: CMTime(seconds: t, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) {
+    let tol = CMTime(seconds: 0.25, preferredTimescale: 600)
+    engine.seek(to: CMTime(seconds: t, preferredTimescale: 600), toleranceBefore: tol, toleranceAfter: tol) {
       [weak self, weak item] _ in
       Task { @MainActor in
         guard let self, self.pendingSeek == request, let item, self.engine.playbackItem === item else { return }
@@ -1328,7 +1335,7 @@ final class PlayerModel: ObservableObject {
       NotificationCenter.default.removeObserver(failedNotice)
       self.failedNotice = nil
     }
-    player.replaceCurrentItem(with: nil)
+    avPlayer?.replaceCurrentItem(with: nil)
     if let mpv = engine as? MPVPlayer { mpv.onUpdate = nil; mpv.onEnd = nil; mpv.onFailure = nil; mpv.stop() }
     loader?.stop()
     loader = nil

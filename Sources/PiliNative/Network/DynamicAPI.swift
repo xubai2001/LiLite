@@ -250,7 +250,8 @@ extension BiliAPI {
     if offset == nil, let uid = user, feedType == "all", author == nil,
       followedCreator == nil, let baseline = data["update_baseline"] as? String, !baseline.isEmpty
     {
-      UserDefaults.standard.set(baseline, forKey: "social.feed.baseline." + uid)
+      UserDefaults(suiteName: "com.liuliuya.PiliNative.runtime")?.set(
+        baseline, forKey: "social.feed.baseline." + uid)
     }
     let rows = data["items"] as? [[String: Any]] ?? []
     let filter=try MomentListFilter.current()

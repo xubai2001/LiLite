@@ -423,15 +423,13 @@ struct Discussion: View {
   }
   @State private var share = false
   @State private var writing = false
-  @State private var composerHidden = false
   /// 评论设置 › 滚动时隐藏发评论按钮; off keeps the floating composer on screen.
   @AppStorage(ReplyComposerButton.autoHideKey) private var composerAutoHide = true
   @State private var anchorGlow = true
-  private final class ComposerScroll { var anchor: CGFloat = 0 }
   @State private var composerScroll = ComposerScroll()
   private func setComposerHidden(_ value: Bool) {
-    guard composerHidden != value else { return }
-    withAnimation(.easeInOut(duration: 0.18)) { composerHidden = value }
+    guard composerScroll.hidden != value else { return }
+    composerScroll.hidden = value
   }
   // Composer panel state (the original's bottom panel: keyboard, emotes or "more" grid).
   @State private var composerFocus = false
@@ -562,7 +560,7 @@ struct Discussion: View {
       .piliOnScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y + $0.contentInsets.top } action: { _, y in
         guard embeddedTitle != nil else { return }
         if y <= 8 || !composerAutoHide { setComposerHidden(false); composerScroll.anchor = y; return }
-        if composerHidden {
+        if composerScroll.hidden {
           if composerScroll.anchor - y > 24 { setComposerHidden(false); composerScroll.anchor = y } else { composerScroll.anchor = max(composerScroll.anchor, y) }
         } else {
           if y - composerScroll.anchor > 24 { setComposerHidden(true); composerScroll.anchor = y } else { composerScroll.anchor = min(composerScroll.anchor, y) }
@@ -614,7 +612,7 @@ struct Discussion: View {
       // Embedded under a player there is no navigation bar of our own: offer a floating composer.
       if embeddedTitle != nil, accounts.state.active != nil {
         ReplyComposeFab(
-          hidden: (composerHidden && composerAutoHide) || writing, disabled: inputDisabled
+          scroll: composerScroll, autoHide: composerAutoHide, forceHidden: writing, disabled: inputDisabled
         ) {
           if let active = accounts.state.active { begin(nil, owner: active) }
         }
@@ -1296,8 +1294,9 @@ struct Discussion: View {
         } else if readAction(r, viewer: uid) == selected {
           myActions[r.id] = 0
         }
+      } else {
+        revision += 1
       }
-      revision += 1
     } catch { if accounts.state.active == uid { issue = error.localizedDescription } }
   }
   private func send() async {
@@ -1406,19 +1405,26 @@ private struct ThreadFirstFloor: ViewModifier {
   }
 }
 
+@MainActor private final class ComposerScroll: ObservableObject {
+  var anchor: CGFloat = 0
+  @Published var hidden = false
+}
+
 /// The floating 发评论 button of comments embedded under a player. It sits in the screen's
 /// bottom trailing corner as far from the side as from the bottom, following the display's
 /// rounded corner like the original client's; it always leaves downwards (scrolling down, the
 /// composer opening or any keyboard rising) and never rides up on the keyboard.
 private struct ReplyComposeFab: View {
-  let hidden: Bool
+  @ObservedObject var scroll: ComposerScroll
+  let autoHide: Bool
+  let forceHidden: Bool
   let disabled: Bool
   let action: () -> Void
   @State private var keyboard = false
   /// Space between the visible circle and the screen's side and bottom.
   private var inset: CGFloat { WindowMetrics.homeIndicator > 0 ? 26 : 16 }
   var body: some View {
-    let away = hidden || keyboard
+    let away = (scroll.hidden && autoHide) || forceHidden || keyboard
     // The 46 pt circle sits centred in a 56 pt target.
     let pad = inset - 5
     Button(action: action) {

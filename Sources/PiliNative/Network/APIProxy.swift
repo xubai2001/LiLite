@@ -7,14 +7,18 @@ import Foundation
   import Glibc
 #endif
 
-struct APIProxy: Codable, Equatable {
+struct APIProxy: Codable, Equatable, Sendable {
   static let key = "network.httpProxy"
+  private static let cache = DecodedSettingCache<APIProxy>()
   var enabled = false, host = "", port = ""
   static func current(_ d: UserDefaults = .standard) -> Self {
-    guard let bytes = d.data(forKey: key),
-      let saved = try? JSONDecoder().decode(Self.self, from: bytes)
-    else { return Self() }
-    return saved
+    guard let bytes = d.data(forKey: key) else { return Self() }
+    if d === UserDefaults.standard {
+      return cache.value(for: bytes) { raw in
+        (try? JSONDecoder().decode(Self.self, from: raw)) ?? Self()
+      }
+    }
+    return (try? JSONDecoder().decode(Self.self, from: bytes)) ?? Self()
   }
   func validated() throws -> Self {
     let raw = host.trimmingCharacters(in: .whitespacesAndNewlines)

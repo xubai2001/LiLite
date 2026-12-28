@@ -26,7 +26,16 @@ import UIKit
   /// `CardZoomTransition.open`), so another transition can begin under it at any time.
   fileprivate static var opening: CardZoomTransition?
 
+  private static var observingLifecycle = false
   static func watch(_ window: UIWindow?) {
+    if !observingLifecycle {
+      observingLifecycle = true
+      NotificationCenter.default.addObserver(
+        forName: UIApplication.willResignActiveNotification, object: nil, queue: .main
+      ) { _ in
+        Task { @MainActor in CardZoom.settle() }
+      }
+    }
     guard let window, !watched.contains(window) else { return }
     watched.add(window)
     window.addGestureRecognizer(TouchWatch())
@@ -203,9 +212,10 @@ private final class TouchWatch: UIGestureRecognizer {
     }
     var view = touched
     while let current = view {
-      // The class's own name only: a SwiftUI hosting view's generic arguments spell out the
-      // whole view tree under it, so every touch would look like one on a menu or an alert.
-      let name = String(describing: type(of: current)).prefix { $0 != "<" }
+      // Use NSStringFromClass instead of String(describing: type(of:)) to avoid multi-KB Swift
+      // generic demangling on every touch down across the entire app.
+      let raw = NSStringFromClass(type(of: current))
+      let name = raw.prefix { $0 != "<" }
       if name.contains("Menu") || name.contains("Alert") { return true }
       view = current.superview
     }
@@ -303,11 +313,24 @@ struct CardZoomSource: ViewModifier {
     }
   }
 }
+private struct CardZoomCoverModifier: ViewModifier {
+  var radius: CGFloat?
+  @Environment(\.cardZoom) private var enabled
+  @Environment(\.cardZoomStyle) private var style
+  @Environment(\.interfaceScaled) private var scaled
+  @ViewBuilder func body(content: Content) -> some View {
+    if enabled && !scaled && style == .custom {
+      content.background { CardZoomMarker(role: .cover, radius: radius).allowsHitTesting(false) }
+    } else {
+      content
+    }
+  }
+}
 extension View {
   /// The picture of a card: it is what travels to the opened page's hero. `radius` is the corner
   /// radius of the card when the picture spans it, or of the picture when it is a thumbnail.
   func cardZoomCover(radius: CGFloat? = nil) -> some View {
-    background { CardZoomMarker(role: .cover, radius: radius).allowsHitTesting(false) }
+    modifier(CardZoomCoverModifier(radius: radius))
   }
   /// Where a page receives the picture of the card that opened it (a player, a banner).
   func cardZoomHero() -> some View {

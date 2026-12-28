@@ -111,6 +111,7 @@ import SwiftUI
         .modifier(AgentBridgeHost(accounts: accounts, active: $active, incoming: $incoming, layout: layout, returnHome: { returnHome(layout) }))
         .tracksWindowCanvas()
         .task {
+          PlaybackMemory.prewarm()
           NativeMetricSubscriber.start()
           LaunchWarmup.start()
           await accounts.refresh()

@@ -138,13 +138,24 @@ struct ReplyRichText: View {
   }
   private func loadImages<S: Sequence>(_ urls: S) async where S.Element == URL {
     let wanted = Set(urls)
-    if images.keys.contains(where: { !wanted.contains($0) }) { images = images.filter { wanted.contains($0.key) } }
-    for url in urls where images[url] == nil {
-      guard !Task.isCancelled else { return }
-      if let img = await ReplyEmoteImages.shared.image(url.absoluteString), !Task.isCancelled {
-        images[url] = img
+    let missing = wanted.filter { images[$0] == nil }
+    let trimmed = images.keys.contains(where: { !wanted.contains($0) })
+    guard !missing.isEmpty || trimmed else { return }
+    var next = trimmed ? images.filter { wanted.contains($0.key) } : images
+    if !missing.isEmpty {
+      await withTaskGroup(of: (URL, UIImage?).self) { group in
+        for url in missing {
+          group.addTask {
+            (url, await ReplyEmoteImages.shared.image(url.absoluteString))
+          }
+        }
+        for await (url, img) in group {
+          if let img { next[url] = img }
+        }
       }
     }
+    guard !Task.isCancelled else { return }
+    images = next
   }
   /// The document as one `Text`: styles and links as attributes, emotes as inline images sized
   /// to the line like the text view's attachments (their names show until they load).

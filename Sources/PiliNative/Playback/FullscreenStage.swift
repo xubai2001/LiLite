@@ -84,6 +84,7 @@ struct FullscreenStage<Content: View>: UIViewControllerRepresentable {
 
   func makeUIViewController(context: Context) -> FullscreenStageController { FullscreenStageController() }
   func updateUIViewController(_ c: FullscreenStageController, context: Context) {
+    guard !c.isFinished else { return }
     c.host.rootView = AnyView(content().environment(\.self, context.environment))
     c.entry = entry
     c.inline = inline
@@ -102,6 +103,7 @@ struct FullscreenStage<Content: View>: UIViewControllerRepresentable {
   var covered: ((Bool) -> Void)?
   var finish: (() -> Void)?
   var reduced = false
+  var isFinished: Bool { phase == .finished }
   private let backdrop = UIView(), viewport = UIView()
   private let orientation = PlaybackOrientation()
   private var mode = FullscreenMode.keep, picture = CGSize.zero
@@ -127,6 +129,23 @@ struct FullscreenStage<Content: View>: UIViewControllerRepresentable {
     host.view.backgroundColor = .black
     viewport.addSubview(host.view)
     host.didMove(toParent: self)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(didBecomeActive),
+      name: UIApplication.didBecomeActiveNotification, object: nil)
+  }
+  @objc private func didBecomeActive() {
+    CoverTransition.release()
+    guard visible, phase != .finished else { return }
+    if rotating {
+      rotating = false
+      if phase == .entering { phase = .full }
+      view.setNeedsLayout()
+      reconcile()
+    } else if phase == .full {
+      place(at: view.bounds, canvas: view.bounds.size)
+    } else if phase == .entering || phase == .exiting {
+      reconcile()
+    }
   }
   override func viewDidLayoutSubviews() {
     super.viewDidLayoutSubviews()
@@ -291,6 +310,7 @@ struct FullscreenStage<Content: View>: UIViewControllerRepresentable {
       options: [.beginFromCurrentState, .curveEaseInOut, .allowUserInteraction], animations: changes) { _ in complete() }
   }
   func stop() {
+    NotificationCenter.default.removeObserver(self)
     visible = false
     generation += 1
     noResize?.cancel()

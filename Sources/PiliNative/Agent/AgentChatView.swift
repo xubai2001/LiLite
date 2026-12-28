@@ -523,11 +523,25 @@ private struct AgentMessageBubble: View {
     }
   }
 
+  private static let frameImageCache: NSCache<NSUUID, UIImage> = {
+    let c = NSCache<NSUUID, UIImage>()
+    c.countLimit = 48
+    return c
+  }()
+
+  private func cachedFrameImage(id: UUID, data: Data) -> UIImage? {
+    let key = id as NSUUID
+    if let hit = Self.frameImageCache.object(forKey: key) { return hit }
+    guard let decoded = UIImage(data: data) else { return nil }
+    Self.frameImageCache.setObject(decoded, forKey: key)
+    return decoded
+  }
+
   private var userBubble: some View {
     HStack {
       Spacer(minLength: 42)
       VStack(alignment: .trailing, spacing: 6) {
-        if let jpeg = message.attachedFrameJPEG, let uiImage = UIImage(data: jpeg) {
+        if let jpeg = message.attachedFrameJPEG, let uiImage = cachedFrameImage(id: message.id, data: jpeg) {
           ZStack(alignment: .bottomTrailing) {
             Image(uiImage: uiImage)
               .resizable().scaledToFill()
@@ -563,7 +577,7 @@ private struct AgentMessageBubble: View {
       }
       if !message.text.isEmpty {
         VStack(alignment: .leading, spacing: 8) {
-          markdownText(message.text)
+          (isStreaming ? Text(verbatim: message.text) : markdownText(message.text))
             .font(.subheadline)
             .foregroundStyle(.primary)
             .textSelection(.enabled)

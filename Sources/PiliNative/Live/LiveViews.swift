@@ -257,6 +257,7 @@ struct LivePlayer: View {
           fullscreen: enlarged,
           expand: expand, upscale: upscale
         ).allowsHitTesting(!locked)
+          .backSwipeExclusion()
           .modifier(PlayerKeyboard(player:player,live:true,locked:locked,fullscreen:{if locked{locked=false};expand()},bullets:{showChat.toggle()},
             lock:{if enlarged {locked.toggle()}},allowCapture:!audioOnly,full:enlarged,cid:identity?.room_id,liveRefresh:{reload+=1},liveSend:{keyboardChat=true}))
           .onReceive(player.publisher(for:\.timeControlStatus).removeDuplicates()){ state in

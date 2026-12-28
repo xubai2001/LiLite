@@ -69,12 +69,12 @@ struct ArchiveRelatedList: View {
   @EnvironmentObject private var accounts: AccountContext
   @AppStorage("detail.related") private var enabled = true
   @State private var items: [Video] = []
+  @State private var shownCount = 0
   @State private var failed = false
   @State private var loaded = false
   var body: some View {
-    // Always keep a concrete container: an empty Group would never run the load task. Lazy, so
-    // the forty rows (cover, link and menu each) are built as they scroll in, not all at once
-    // with the page.
+    // Always keep a concrete container: an empty Group would never run the load task. Batching
+    // avoids instantiating all ~40 rows at once when nested inside DetailView's outer LazyVStack.
     LazyVStack(alignment: .leading, spacing: 0) {
       if enabled {
         Rectangle().fill(OfficialIntro.ga2).frame(height: 0.5).padding(.horizontal, OfficialIntro.d(12))
@@ -88,18 +88,25 @@ struct ArchiveRelatedList: View {
           Text("暂无相关视频").officialFont(13).foregroundStyle(OfficialIntro.ga5)
             .frame(maxWidth: .infinity).padding(.vertical, 24)
         }
-        ForEach(items) { video in
+        ForEach(items.prefix(shownCount)) { video in
           ArchiveRelatedRow(video: video)
+        }
+        if shownCount < items.count {
+          Color.clear.frame(height: 1)
+            .onAppear {
+              shownCount = min(items.count, shownCount + 12)
+            }
         }
       }
     }.frame(maxWidth: .infinity, alignment: .leading)
     .task(id: "\(bvid):\(accounts.state.owner(.role(.recommend)) ?? "")") { await load() }
     .environment(\.discoveryCardRemoval, { change in
       items.removeAll { v in v.bvid == change.archive || (change.creator != nil && v.owner?.mid == change.creator) }
+      shownCount = min(shownCount, items.count)
     })
   }
   @MainActor private func load() async {
-    guard enabled else { items = []; return }
+    guard enabled else { items = []; shownCount = 0; return }
     let owner = accounts.state.owner(.role(.recommend)) ?? ""
     do {
       let list = try await BiliAPI.shared.read(
@@ -112,6 +119,7 @@ struct ArchiveRelatedList: View {
       let filtered = await withTaskCancellationHandler { await filtering.value } onCancel: { filtering.cancel() }
       try Task.checkCancellation()
       items = filtered
+      shownCount = min(filtered.count, 8)
       failed = false
       loaded = true
     } catch {

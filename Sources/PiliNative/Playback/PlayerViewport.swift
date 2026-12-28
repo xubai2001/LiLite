@@ -1,5 +1,6 @@
 import AVKit
 import SwiftUI
+import UIKit
 
 /// The AVKit renderer stays attached to its player. Only its picture is resized while its system
 /// controls are off. Captions, hit targets and app controls continue to use the unscaled viewport.
@@ -28,6 +29,8 @@ struct Theater: View {
   @AppStorage("player.edgeToEdge") private var edgeToEdge = false
   @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
   @Environment(\.dynamicTypeSize) private var textSize
+  @Environment(\.scenePhase) private var scenePhase
+  @GestureState private var pinchActive = false
   @State private var visible = true
   @State private var editing = false
   @State private var system = false
@@ -118,24 +121,26 @@ struct Theater: View {
           }
         }.frame(width: size.width, height: size.height).clipped().contentShape(Rectangle())
           .simultaneousGesture(
-            MagnifyGesture().onChanged { v in
-              guard showsControls, !system, !clock.picture.inPictureInPicture else { return }
-              if initialZoom == nil { initialZoom = zoom }
-              touch.pinching = true
-              touch.horizontalSeek = nil
-              zoom = (initialZoom ?? zoom).magnified(
-                v.magnification,
-                anchor: CGPoint(x: v.startAnchor.x, y: v.startAnchor.y), size: size,
-                shrinks: shrinks)
-              if !visible { visible = true }
-            }.onEnded { _ in
-              if touch.pinching {
-                touch.ignorePanBefore = ProcessInfo.processInfo.systemUptime + 0.2
-              }
-              initialZoom = nil
-              touch.pinching = false
-              wake()
-            }, including: system || !showsControls ? .subviews : .all
+            MagnifyGesture()
+              .updating($pinchActive) { _, active, _ in active = true }
+              .onChanged { v in
+                guard showsControls, !system, !clock.picture.inPictureInPicture else { return }
+                if initialZoom == nil { initialZoom = zoom }
+                touch.pinching = true
+                touch.horizontalSeek = nil
+                zoom = (initialZoom ?? zoom).magnified(
+                  v.magnification,
+                  anchor: CGPoint(x: v.startAnchor.x, y: v.startAnchor.y), size: size,
+                  shrinks: shrinks)
+                if !visible { visible = true }
+              }.onEnded { _ in
+                if touch.pinching {
+                  touch.ignorePanBefore = ProcessInfo.processInfo.systemUptime + 0.2
+                }
+                initialZoom = nil
+                touch.pinching = false
+                wake()
+              }, including: system || !showsControls ? .subviews : .all
           )
           .simultaneousGesture(
             TapGesture(count:2).exclusively(before:TapGesture()).onEnded{value in
@@ -153,9 +158,11 @@ struct Theater: View {
               HStack {
                 Spacer()
                 Button {
-                  system = false
-                  visible = true
-                  wake()
+                  afterTouch {
+                    system = false
+                    visible = true
+                    wake()
+                  }
                 } label: {
                   Label("应用控件", systemImage: "rectangle.and.hand.point.up.left")
                     .font(.caption).padding(6).background(.black.opacity(0.65), in: Capsule())
@@ -219,6 +226,7 @@ struct Theater: View {
     }
     .background { if let native = player.nativePlayer { VideoSceneMarker(player: native) } }
     .background { if let mpv = player as? MPVPlayer, let upscale { MPVUpscaleBinding(player: mpv, session: upscale) } }
+    .background { PlayerGestureWatchdog().allowsHitTesting(false).accessibilityHidden(true) }
     .alert("画中画", isPresented: Binding(get: { pipError != nil }, set: { if !$0 { pipError = nil } })) {
       Button("好") {}
     } message: { Text(pipError ?? "") }
@@ -230,6 +238,25 @@ struct Theater: View {
     }
     .onReceive(NotificationCenter.default.publisher(for: .piliMPVPiPError)) { n in
       if (n.object as AnyObject?) === player { pipError = "画中画启动失败，请稍后重试" }
+    }
+    .onChange(of: pinchActive) { _, active in
+      if !active && (touch.pinching || initialZoom != nil) {
+        touch.ignorePanBefore = ProcessInfo.processInfo.systemUptime + 0.15
+        initialZoom = nil
+        touch.pinching = false
+        wake()
+      }
+    }
+    .onChange(of: scenePhase) { _, phase in
+      resetTransientTouch()
+      if phase == .active { wake() }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+      resetTransientTouch()
+    }
+    .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+      resetTransientTouch()
+      wake()
     }
     .onChange(of: ObjectIdentifier(player)) { _, _ in
       clock.attach(player)
@@ -255,8 +282,7 @@ struct Theater: View {
     }
     .onDisappear {
       clock.close()
-      touch.pinching = false
-      touch.horizontalSeek = nil
+      resetTransientTouch()
       touch.reveal = nil
     }
     // The official client's auto-hide: 3 s after the controls come up, and only while playing —
@@ -274,9 +300,13 @@ struct Theater: View {
       if !touching && !reading { visible = false }
     }
     // A seek by sliding over the picture puts the controls away when it ends, as the official
-    // client does.
+    // client does. Defer so the active drag gesture finishes cleanly before controls unmount.
     .onChange(of: touch.horizontalSeek == nil) { _, ended in
-      if ended, visible, !voiceOver, panel == nil { visible = false }
+      if ended, visible, !voiceOver, panel == nil {
+        afterTouch {
+          if touch.horizontalSeek == nil, visible, !voiceOver, panel == nil { visible = false }
+        }
+      }
     }
     .modifier(lockFollowing)
   }
@@ -474,8 +504,9 @@ struct Theater: View {
         .allowsHitTesting(false)
       }
       // Paused with the controls put away: the reference player's play mark in a glass bubble.
+      // Defer state transition so the bubble's button gesture finishes cleanly before unmounting.
       if !visible, panel == nil, clock.ready, !clock.playing, !slots.suspended {
-        PlayerPausedBubble { playPause(); wake() }
+        PlayerPausedBubble { afterTouch { playPause(); wake() } }
           .transition(.opacity.combined(with: .scale(scale: 1.15)))
       }
     }
@@ -565,8 +596,10 @@ struct Theater: View {
         if let upscale { UpscaleButton(session: upscale) }
         if abs(zoom.scale - 1) > 0.005 {
           Button {
-            withAnimation(.easeOut(duration: 0.22)) { resetZoom() }
-            wake()
+            afterTouch {
+              withAnimation(.easeOut(duration: 0.22)) { resetZoom() }
+              wake()
+            }
           } label: { PlayerWordGlyph(text: "还原") }
             .accessibilityLabel("还原画面").transition(.opacity)
         }
@@ -737,8 +770,10 @@ struct Theater: View {
       }
       if abs(zoom.scale - 1) > 0.005 {
         Button {
-          withAnimation(.easeOut(duration: 0.22)) { resetZoom() }
-          wake()
+          afterTouch {
+            withAnimation(.easeOut(duration: 0.22)) { resetZoom() }
+            wake()
+          }
         } label: {
           PlayerGlyph(symbol: "arrow.up.left.and.down.right.magnifyingglass", size: 17)
         }.accessibilityLabel("还原画面").transition(.opacity)
@@ -843,8 +878,10 @@ struct Theater: View {
     if wide, let extra = slots.bottomWide { extra }
     if abs(zoom.scale - 1) > 0.005 {
       Button {
-        withAnimation(.easeOut(duration: 0.22)) { resetZoom() }
-        wake()
+        afterTouch {
+          withAnimation(.easeOut(duration: 0.22)) { resetZoom() }
+          wake()
+        }
       } label: {
         PlayerGlyph(symbol: "arrow.up.left.and.down.right.magnifyingglass")
       }.accessibilityLabel("还原画面").accessibilityValue(String(format: "%.2f 倍", zoom.scale))
@@ -872,7 +909,12 @@ struct Theater: View {
     let ended = editing && !value
     editing = value
     // As the official client: letting go of the progress bar puts the controls away.
-    if ended && !voiceOver && panel == nil { visible = false }
+    // Defer hiding so the seek bar's drag gesture finishes cleanly before unmounting.
+    if ended && !voiceOver && panel == nil {
+      afterTouch {
+        if !editing && !voiceOver && panel == nil { visible = false }
+      }
+    }
     wake()
   }
   private func jump(_ seconds: Double) {
@@ -894,5 +936,58 @@ struct Theater: View {
     zoom = ViewportZoom()
     initialZoom = nil
     touch.pinching = false
+  }
+  private func resetTransientTouch() {
+    initialZoom = nil
+    touch.pinching = false
+    touch.ignorePanBefore = 0
+    touch.horizontalSeek = nil
+    editing = false
+    scrub = nil
+  }
+}
+
+/// Recovers UIKit / SwiftUI gesture recognizers inside the player container after returning
+/// from the lock screen, where interrupted touches can otherwise leave a recognizer wedged.
+private struct PlayerGestureWatchdog: UIViewRepresentable {
+  func makeUIView(context: Context) -> Watcher { Watcher() }
+  func updateUIView(_ view: Watcher, context: Context) {}
+  final class Watcher: UIView {
+    override init(frame: CGRect) {
+      super.init(frame: frame)
+      isUserInteractionEnabled = false
+      isHidden = true
+      NotificationCenter.default.addObserver(
+        self, selector: #selector(didBecomeActive),
+        name: UIApplication.didBecomeActiveNotification, object: nil)
+    }
+    required init?(coder: NSCoder) { nil }
+    @objc private func didBecomeActive() {
+      guard window != nil else { return }
+      Task { @MainActor [weak self] in
+        self?.recoverRecognizers()
+      }
+    }
+    private func recoverRecognizers() {
+      var root: UIView = self
+      for _ in 0..<3 {
+        guard let parent = root.superview, !(parent is UIWindow),
+          !(parent is UIScrollView), !(parent.next is UINavigationController) else { break }
+        root = parent
+      }
+      Self.bounceStuckRecognizers(in: root)
+    }
+    private static func bounceStuckRecognizers(in view: UIView) {
+      for g in view.gestureRecognizers ?? [] where g.isEnabled {
+        if g.delegate is StackBackSwipe || g.delegate is LeadingEdgeNavigation.Probe { continue }
+        if g.state == .began || g.state == .changed || g.state == .ended || g.state == .cancelled {
+          g.isEnabled = false
+          g.isEnabled = true
+        }
+      }
+      for sub in view.subviews {
+        bounceStuckRecognizers(in: sub)
+      }
+    }
   }
 }

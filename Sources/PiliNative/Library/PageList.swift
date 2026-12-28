@@ -142,26 +142,27 @@ struct PageList<Item: Identifiable, Row: View>: View where Item.ID: Hashable {
       let limit = max(150, min(500, cardWidth)) * 2
       ScrollView {
         // One column is the original's and the official app's feed: cards run edge to edge and
-        // carry their own 8pt separator. Wider windows keep the padded waterfall.
-        LazyVStack(alignment: .center, spacing: columns > 1 ? 4 : 0) {
+        // carry their own 8pt separator. Wider windows keep the padded waterfall while allowing
+        // embedded headers/controls to span full width and scroll naturally with content.
+        LazyVStack(alignment: .center, spacing: 0) {
           if let heading { heading.id(refreshHeader) }
           if let controls { controls.id("pili.page.controls") }
           if columns > 1 {
             FeedWaterfall(
               items: items, available: full, viewport: frame.size.height, columns: columns, row: row
             )
+            .padding(.horizontal, 16).padding(.vertical, 6)
           } else {
             ForEach(items) { item in
               row(item).frame(maxWidth: min(frame.size.width, max(limit, 640)), alignment: .leading)
                 .onAppear { readAhead(item) }.id(item.id)
             }
           }
-          footer
+          footer.padding(.horizontal, columns > 1 ? 16 : 0)
           if channelActive, active, autoPage, let next, message == nil {
             pageEdge(next)
           }
-        }.padding(.horizontal, columns > 1 ? 16 : 0).padding(.vertical, columns > 1 ? 6 : 0)
-          .frame(maxWidth: .infinity)
+        }.frame(maxWidth: .infinity)
       }.reportsScrollCollapse()
     }
   }

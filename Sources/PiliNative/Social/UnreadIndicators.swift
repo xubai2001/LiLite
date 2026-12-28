@@ -31,9 +31,11 @@ extension BiliAPI {
     if owner.mobileToken?.isEmpty == false {
       return try await socialService(for: uid).unseenCount()
     }
-    guard let baseline = UserDefaults.standard.string(forKey: "social.feed.baseline." + uid),
-      !baseline.isEmpty
-    else { return nil }
+    let baselineKey = "social.feed.baseline." + uid
+    let baseline =
+      UserDefaults(suiteName: "com.liuliuya.PiliNative.runtime")?.string(forKey: baselineKey)
+      ?? UserDefaults.standard.string(forKey: baselineKey)
+    guard let baseline, !baseline.isEmpty else { return nil }
     struct Update: Decodable { let update_num: Int64 }
     return try await read(
       "/x/polymer/web-dynamic/v1/feed/all/update", ["type": "all", "update_baseline": baseline],

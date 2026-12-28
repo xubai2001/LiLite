@@ -439,7 +439,16 @@ struct FullscreenSeekBar: View {
   @State private var detents = SlideDetents()
   /// Where the drag began, as a fraction of the length.
   @State private var origin: Double?
+  @Environment(\.scenePhase) private var scenePhase
+  @GestureState private var dragging = false
   private var time: Double { scrub ?? external ?? readout.seconds }
+  private func cancelDrag() {
+    guard scrub != nil || origin != nil else { return }
+    scrub = nil
+    origin = nil
+    detents.finish()
+    editing(false)
+  }
   var body: some View {
     HStack(spacing: compact ? 10 : 12) {
       Text(clockText(time)).frame(minWidth: compact ? 34 : 42, alignment: .leading)
@@ -464,22 +473,24 @@ struct FullscreenSeekBar: View {
         .frame(maxHeight: .infinity)
         .contentShape(Rectangle())
         .gesture(
-          DragGesture(minimumDistance: 0).onChanged { v in
-            guard clock.duration > 0 else { return }
-            if scrub == nil {
-              TouchFeedback.light(); editing(true)
-              origin = min(1, max(0, readout.seconds / clock.duration))
-            }
-            let f = min(1, max(0, v.location.x / w))
-            scrub = f * clock.duration
-            detents.move(f, origin: origin)
-          }.onEnded { v in
-            if clock.duration > 0 { seek(min(1, max(0, v.location.x / w)) * clock.duration) }
-            scrub = nil
-            origin = nil
-            detents.finish()
-            editing(false)
-          })
+          DragGesture(minimumDistance: 0)
+            .updating($dragging) { _, active, _ in active = true }
+            .onChanged { v in
+              guard clock.duration > 0 else { return }
+              if scrub == nil {
+                TouchFeedback.light(); editing(true)
+                origin = min(1, max(0, readout.seconds / clock.duration))
+              }
+              let f = min(1, max(0, v.location.x / w))
+              scrub = f * clock.duration
+              detents.move(f, origin: origin)
+            }.onEnded { v in
+              if clock.duration > 0 { seek(min(1, max(0, v.location.x / w)) * clock.duration) }
+              scrub = nil
+              origin = nil
+              detents.finish()
+              editing(false)
+            })
         .animation(.easeOut(duration: 0.15), value: scrub == nil)
       }
       .frame(height: compact ? 28 : 32)
@@ -495,12 +506,9 @@ struct FullscreenSeekBar: View {
       let step = max(1, UserDefaults.standard.object(forKey: "player.seekStep") as? Double ?? 10)
       seek(min(clock.duration, max(0, time + (direction == .increment ? step : -step))))
     }
-    .onDisappear {
-      if scrub != nil {
-        scrub = nil
-        editing(false)
-      }
-    }
+    .onChange(of: dragging) { _, active in if !active { cancelDrag() } }
+    .onChange(of: scenePhase) { _, phase in if phase != .active { cancelDrag() } }
+    .onDisappear { cancelDrag() }
   }
 }
 

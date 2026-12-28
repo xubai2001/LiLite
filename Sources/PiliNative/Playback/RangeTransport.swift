@@ -49,6 +49,7 @@ final class RangeTransport: CertificateSessionDelegate, URLSessionDataDelegate, 
   private var session: URLSession!
   private let lock = NSLock()
   private var tasks: [Int: Transfer] = [:]
+  private var closed = false
   override init() {
     super.init()
     let c = URLSessionConfiguration.ephemeral
@@ -76,9 +77,14 @@ final class RangeTransport: CertificateSessionDelegate, URLSessionDataDelegate, 
     else { throw URLError(.badURL) }
     let owner = CancelLink()
     return try await withTaskCancellationHandler {
-      try await withCheckedThrowingContinuation { cont in
-        let task = session.dataTask(with: r)
+      try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Response, Error>) in
         lock.lock()
+        if closed {
+          lock.unlock()
+          cont.resume(throwing: CancellationError())
+          return
+        }
+        let task = session.dataTask(with: r)
         tasks[task.taskIdentifier] = Transfer(limit, request, acceptsShortResource, cont)
         lock.unlock()
         owner.start(task)
@@ -87,7 +93,16 @@ final class RangeTransport: CertificateSessionDelegate, URLSessionDataDelegate, 
       owner.cancel()
     }
   }
-  func close() { session.invalidateAndCancel() }
+  func close() {
+    let pending: [Transfer]
+    lock.lock()
+    closed = true
+    pending = Array(tasks.values)
+    tasks.removeAll()
+    lock.unlock()
+    for t in pending { t.continuation.resume(throwing: CancellationError()) }
+    session.invalidateAndCancel()
+  }
   func urlSession(
     _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void

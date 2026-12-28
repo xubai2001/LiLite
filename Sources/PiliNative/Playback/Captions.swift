@@ -70,17 +70,10 @@ extension BiliAPI {
     var req = URLRequest(url: url, timeoutInterval: 20)
     req.httpShouldHandleCookies = false
     req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
-    let (bytes, response) = try await URLSession.shared.bytes(for: req, delegate: CertificateSessionDelegate())
-    guard response.url?.scheme == "https", (response as? HTTPURLResponse)?.statusCode == 200,
-      response.expectedContentLength <= Int64(SubtitleDocument.maxBytes)
+    let (packet, response) = try await URLSession.shared.data(for: req, delegate: CertificateSessionDelegate())
+    guard response.url?.scheme == "https", (response as? HTTPURLResponse)?.statusCode == 200
     else { throw ServiceError("无法读取字幕") }
-    var packet = Data()
-    packet.reserveCapacity(
-      min(SubtitleDocument.maxBytes, max(4096, Int(response.expectedContentLength))))
-    for try await b in bytes {
-      guard packet.count < SubtitleDocument.maxBytes else { throw ServiceError("字幕文件超过 8 MB") }
-      packet.append(b)
-    }
+    guard packet.count <= SubtitleDocument.maxBytes else { throw ServiceError("字幕文件超过 8 MB") }
     try Task.checkCancellation()
     return try SubtitleDocument(packet, format: .json)
   }

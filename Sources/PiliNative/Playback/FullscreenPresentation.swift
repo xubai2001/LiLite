@@ -1,5 +1,6 @@
 import AVKit
 import SwiftUI
+import UIKit
 
 struct AutoTheater: ViewModifier {
   @ObservedObject var model: PlayerModel
@@ -174,7 +175,7 @@ struct RotateToFullscreen: ViewModifier {
       .onDisappear { UIDevice.current.endGeneratingDeviceOrientationNotifications() }
   }
   private func follow(_ o: UIDeviceOrientation) {
-    guard enabled else { return }
+    guard enabled, UIApplication.shared.applicationState == .active else { return }
     if o.isLandscape, !theater {
       byRotation = true
       theater = true

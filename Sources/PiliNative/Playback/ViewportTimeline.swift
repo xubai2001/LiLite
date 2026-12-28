@@ -125,7 +125,17 @@ struct ViewportSeekBar: View {
   @State private var detents = SlideDetents()
   /// Where the drag began, as a fraction of the length.
   @State private var origin: Double?
+  @Environment(\.scenePhase) private var scenePhase
+  @GestureState private var dragging = false
   private var time: Double { drag ?? external ?? readout.seconds }
+  private func cancelDrag() {
+    guard drag != nil || origin != nil else { return }
+    drag = nil
+    origin = nil
+    detents.finish()
+    scrubbed?(nil)
+    editing(false)
+  }
   var body: some View {
     GeometryReader { g in
       let w = max(1, g.size.width)
@@ -176,24 +186,26 @@ struct ViewportSeekBar: View {
         }
       }.contentShape(Rectangle())
         .gesture(
-          DragGesture(minimumDistance: 0).onChanged { v in
-            guard clock.duration > 0 else { return }
-            if drag == nil {
-              TouchFeedback.light(); editing(true)
-              origin = min(1, max(0, readout.seconds / clock.duration))
-            }
-            let f = min(1, max(0, v.location.x / w))
-            drag = f * clock.duration
-            detents.move(f, origin: origin)
-            scrubbed?(drag)
-          }.onEnded { v in
-            if clock.duration > 0 { seek(min(1, max(0, v.location.x / w)) * clock.duration) }
-            drag = nil
-            origin = nil
-            detents.finish()
-            scrubbed?(nil)
-            editing(false)
-          })
+          DragGesture(minimumDistance: 0)
+            .updating($dragging) { _, active, _ in active = true }
+            .onChanged { v in
+              guard clock.duration > 0 else { return }
+              if drag == nil {
+                TouchFeedback.light(); editing(true)
+                origin = min(1, max(0, readout.seconds / clock.duration))
+              }
+              let f = min(1, max(0, v.location.x / w))
+              drag = f * clock.duration
+              detents.move(f, origin: origin)
+              scrubbed?(drag)
+            }.onEnded { v in
+              if clock.duration > 0 { seek(min(1, max(0, v.location.x / w)) * clock.duration) }
+              drag = nil
+              origin = nil
+              detents.finish()
+              scrubbed?(nil)
+              editing(false)
+            })
     }.frame(height: compact ? 20 : 30)
       .accessibilityElement(children: .ignore).accessibilityLabel("播放进度")
       .accessibilityValue(clockText(time) + "，共" + clockText(clock.duration))
@@ -203,13 +215,10 @@ struct ViewportSeekBar: View {
         let step = max(1, UserDefaults.standard.object(forKey: "player.seekStep") as? Double ?? 10)
         seek(min(clock.duration, max(0, time + (direction == .increment ? step : -step))))
         editing(false)
-      }.onDisappear {
-        if drag != nil {
-          drag = nil
-          scrubbed?(nil)
-          editing(false)
-        }
       }
+      .onChange(of: dragging) { _, active in if !active { cancelDrag() } }
+      .onChange(of: scenePhase) { _, phase in if phase != .active { cancelDrag() } }
+      .onDisappear { cancelDrag() }
   }
 }
 

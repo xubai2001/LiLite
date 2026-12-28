@@ -88,22 +88,27 @@ import UIKit
       notifications.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
         MainActor.assumeIsolated {
           guard let self else { return }
-          let position = self.currentTime().seconds
+          let hasActiveItem = self.currentItem != nil
+          let position = hasActiveItem ? self.currentTime().seconds : 0
           let host = ProcessInfo.processInfo.systemUptime
-          let rate = self.timeControlStatus == .playing ? Double(self.rate) : 0
+          let rate = hasActiveItem && self.timeControlStatus == .playing ? Double(self.rate) : 0
           if note.name == UIApplication.willResignActiveNotification {
             self.picture?.willResignActive()
             self.inactive = true
             self.renderer.setSuspended(true)
-            self.core.rebindVideo(hardware: self.preferredHardware == "no" ? "no" : "videotoolbox-copy",
-              enabled: !self.audioOnly && self.picture?.keepsVideo == true, position: position, rate: rate, host: host)
+            if hasActiveItem {
+              self.core.rebindVideo(hardware: self.preferredHardware == "no" ? "no" : "videotoolbox-copy",
+                enabled: !self.audioOnly && self.picture?.keepsVideo == true, position: position, rate: rate, host: host)
+            }
           } else if note.name == UIApplication.didEnterBackgroundNotification {
             self.picture?.didEnterBackground()
-            self.refreshBackgroundPolicy()
+            if hasActiveItem { self.refreshBackgroundPolicy() }
           } else if note.name == UIApplication.didBecomeActiveNotification {
             self.inactive = false
             self.renderer.setSuspended(false)
-            self.core.rebindVideo(hardware: self.preferredHardware, enabled: !self.audioOnly, position: position, rate: rate, host: host)
+            if hasActiveItem {
+              self.core.rebindVideo(hardware: self.preferredHardware, enabled: !self.audioOnly, position: position, rate: rate, host: host)
+            }
             self.picture?.didBecomeActive()
             PlaybackSleepTimer.shared.check()
             let item = self.backgroundItem
@@ -113,15 +118,19 @@ import UIKit
             if let item, item === self.currentItem, speed > 0, self.rate == 0,
               !ListenQueue.shared.playing, !ListenQueue.shared.loading { self.playImmediately(atRate: speed) }
           }
-          self.updateVideoTrack()
+          if hasActiveItem { self.updateVideoTrack() }
         }
       })
     }
   }
   deinit {
-    MainActor.assumeIsolated { picture?.invalidate() }
+    let pip = picture
+    if let pip { Task { @MainActor in pip.invalidate() } }
     for token in notifications { NotificationCenter.default.removeObserver(token) }
     let client = core
+    // Abort mpv's network I/O immediately BEFORE waiting on GL context teardown so exiting
+    // during a slow/stalled stream or seek never blocks for the full network timeout.
+    client.abortPlayback()
     client.stop()
     renderer.close { client.shutdown() }
   }
@@ -157,19 +166,21 @@ import UIKit
     let soft = choices.first == "no"
     preferredHardware = !hardware || soft ? "no" : copy ? "videotoolbox-copy" : "videotoolbox"
     let buffer = MediaBufferPolicy.current(live: false)
-    let stored = defaults.object(forKey: VideoTransport.bufferKey) as? Double ?? 16
-    // The original's initBuffer: the buffered duration scales with the playback speed, and the
-    // demuxer resumes filling once a third of it has been played.
-    let seconds = (stored.isFinite ? max(0, min(3600, stored)) : 16) * Double(max(0.1, normalSpeed))
+    let stored = defaults.object(forKey: VideoTransport.bufferKey) as? Double ?? 20
+    // Keep cache-secs generous and hysteresis short so 1080P60/4K streams stay continuously
+    // topped up instead of draining to stall before refilling.
+    let seconds = (stored.isFinite ? max(4, min(3600, stored)) : 20) * Double(max(0.5, normalSpeed))
+    let hysteresis = min(4.0, seconds / 4.0)
     let sync = PresentationMode.current
     let filters = AudioFilterChoice.current(volume)
     let options = [
       "hwdec": inactive && preferredHardware != "no" ? "videotoolbox-copy" : preferredHardware,
       "sws-fast": "yes", "sws-scaler": "bilinear",
       "cache": "yes", "cache-secs": String(format: "%.3f", seconds),
-      "demuxer-hysteresis-secs": String(format: "%.3f", seconds / 1.5),
-      "demuxer-max-bytes": String(max(1024 * 1024, buffer)),
-      "demuxer-max-back-bytes": String(buffer), "speed": String(normalSpeed),
+      "demuxer-hysteresis-secs": String(format: "%.3f", hysteresis),
+      "demuxer-max-bytes": String(max(4 * 1024 * 1024, buffer)),
+      "demuxer-max-back-bytes": String(max(4 * 1024 * 1024, min(buffer, 16 * 1024 * 1024))),
+      "speed": String(normalSpeed),
       // "系统自动" on mpv is the original's default, display-resample.
       "video-sync": sync == .system ? PresentationMode.resample.rawValue : sync.rawValue,
       "autosync": String(PresentationMode.smoothing),
@@ -203,9 +214,12 @@ import UIKit
     core.set("speed", String(value))
     changes.send()
   }
+  private static let audioSessionQueue = DispatchQueue(label: "pili.audio.session", qos: .userInitiated)
   private func activateAudio() {
-    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-    try? AVAudioSession.sharedInstance().setActive(true)
+    Self.audioSessionQueue.async {
+      try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+      try? AVAudioSession.sharedInstance().setActive(true)
+    }
   }
   private func didPlay() {
     ListenQueue.shared.yieldPlaybackToVideo()

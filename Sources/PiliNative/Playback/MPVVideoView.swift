@@ -32,6 +32,7 @@ final class MPVRenderer: @unchecked Sendable {
   init(core: MPVCore, active: Bool) {
     self.core = core
     suspended = !active
+    desiredSuspended = !active
     let source = DispatchSource.makeUserDataAddSource(queue: queue)
     source.setEventHandler { [weak self] in self?.draw() }
     updates = source
@@ -177,7 +178,7 @@ final class MPVRenderer: @unchecked Sendable {
     } else {
       pili_mpv_render_buffer(context, Int32(fbo), w, h)
     }
-    glFinish()
+    glFlush()
     frames.enqueue(buffer)
     CVOpenGLESTextureCacheFlush(cache, 0)
   }
@@ -204,16 +205,27 @@ final class MPVRenderer: @unchecked Sendable {
       if released { releaseContext() } else { draw(force: true) }
     }
   }
+  private let suspendLock = NSLock()
+  private var desiredSuspended = false
   func setSuspended(_ value: Bool) {
-    // Complete and release all GPU resources BEFORE willResignActive returns.
-    // mpv allows one context per core, so replace it and reselect vid on the client queue.
-    queue.sync {
-      guard suspended != value, !closed else { return }
+    // Coalesce asynchronously on the render queue so willResignActive/didBecomeActive NEVER
+    // block the main thread or AB-BA deadlock against CAEAGLLayer / CoreAnimation / libmpv.
+    suspendLock.lock()
+    desiredSuspended = value
+    suspendLock.unlock()
+    queue.async { [self] in
+      suspendLock.lock()
+      let target = desiredSuspended
+      suspendLock.unlock()
+      guard suspended != target, !closed else { return }
       releaseContext()
-      suspended = value
+      suspended = target
       guard !pageReleased else { return }
       _ = initialize()
-      if !value { EAGLContext.setCurrent(nil) }
+      if !target {
+        EAGLContext.setCurrent(nil)
+        draw(force: true)
+      }
     }
   }
   func close(_ completion: @escaping () -> Void) {
@@ -239,7 +251,7 @@ final class MPVRenderer: @unchecked Sendable {
     if gl != nil {
       surfaces.values.forEach(destroy)
       textureCache = nil
-      glFinish()
+      glFlush()
       EAGLContext.setCurrent(nil)
     }
     gl = nil

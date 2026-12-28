@@ -106,7 +106,7 @@ import UIKit
     let playing = player.timeControlStatus == .playing
     CMTimebaseSetRateAndAnchorTime(frames.timebase, rate: playing ? Double(player.rate) : 0,
       anchorTime: player.currentTime(), immediateSourceTime: CMClockGetTime(CMClockGetHostTimeClock()))
-    controller?.canStartPictureInPictureAutomaticallyFromInline = automatic && hasFrame
+    controller?.canStartPictureInPictureAutomaticallyFromInline = automatic && hasFrame && playing
     controller?.invalidatePlaybackState()
     player.renderer.configurePiP(frames, source: size, render: renderSize, active: active,
       enabled: true)
@@ -154,7 +154,7 @@ import UIKit
   func didBecomeActive() {
     backgroundCheck?.cancel()
     automaticPending = false
-    if enteredBackground && active {
+    if active {
       requestedStop = true
       controller?.stopPictureInPicture()
     }

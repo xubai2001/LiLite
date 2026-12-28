@@ -7,21 +7,45 @@ import SwiftUI
   private(set) var entries: [Entry] = []
   private var seen = Set<UUID>()
   private var clockID: ObjectIdentifier?, watermark: Double?
+  private var lastPublish = 0.0
+  private var publishTask: Task<Void, Never>?
   func line(for bullet: Bullet) -> LiveLine? { entries.first { $0.bullet == bullet }?.line }
   func clear() {
+    publishTask?.cancel()
+    publishTask = nil
     entries.removeAll()
     seen.removeAll()
     clockID = nil
     watermark = nil
+    lastPublish = ProcessInfo.processInfo.systemUptime
     revision = UUID()
+  }
+  private func schedulePublish(immediate: Bool) {
+    let now = ProcessInfo.processInfo.systemUptime
+    if immediate || now - lastPublish >= 0.25 {
+      publishTask?.cancel()
+      publishTask = nil
+      lastPublish = now
+      revision = UUID()
+      return
+    }
+    guard publishTask == nil else { return }
+    let waitMs = max(16, Int(((0.25 - (now - lastPublish)) * 1000).rounded()))
+    publishTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(for: .milliseconds(waitMs))
+      guard let self, !Task.isCancelled else { return }
+      self.publishTask = nil
+      self.lastPublish = ProcessInfo.processInfo.systemUptime
+      self.revision = UUID()
+    }
   }
   func update(lines: [LiveLine], player: AVPlayer, shield: LiveShield?, fresh: Bool) {
     let id = ObjectIdentifier(player)
     let position = player.currentTime().seconds
     let now = ProcessInfo.processInfo.systemUptime
     let current = Set(lines.map(\.id))
-    if fresh || clockID != id || (position.isFinite && watermark.map { position + 1 < $0 } == true)
-    {
+    let reset = fresh || clockID != id || (position.isFinite && watermark.map { position + 1 < $0 } == true)
+    if reset {
       // A newly connected/reattached player starts at the live edge, without projecting history into the picture.
       clear()
       seen = current
@@ -50,7 +74,7 @@ import SwiftUI
       changed = true
     }
     if position.isFinite { watermark = position }
-    if changed { revision = UUID() }
+    if changed { schedulePublish(immediate: reset) }
   }
 }
 struct LiveTrackView: View {

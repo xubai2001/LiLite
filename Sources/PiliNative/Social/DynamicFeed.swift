@@ -53,76 +53,39 @@ private struct AccountDynamicFeed: View {
   @State private var expandedLive = UserDefaults.standard.bool(forKey: "social.expandLive")
   @State private var drawer = false
   @State private var destination: FeedPanelDestination?
+  @ScaledMetric(relativeTo: .caption) private var topRailHeight: CGFloat = 88
   private var position: FeedPanelPosition { FeedPanelPosition.resolved(positionValue) }
   /// A large window (iPad, an open iPhone Duo): one header row of scopes and actions, no
   /// navigation bar above it, as the home page's.
   private var wide: Bool { WindowCanvas.shared.large }
   var body: some View {
     VStack(spacing: 0) {
-      FeedPanelHost(position: position, shown: $drawer) {
+      FeedPanelHost(position: position, embedTopPanelInContent: true, shown: $drawer) {
         FeedPeoplePanel(
           uid: uid, position: position, selected: kind == "up" ? creator?.mid : nil,
           model: directory, expandedLive: $expandedLive, select: select, open: open
         )
         .buttonStyle(.plain)
       } content: {
-        VStack(spacing: 0) {
-          if kind == "up", let creator {
-            Button {
-              open(.creator(creator.mid, creator.uname ?? "UP 主"))
-            } label: {
-              HStack(spacing: 4) {
-                Text("进入 \(creator.uname ?? String(creator.mid)) 的空间")
-                Image(systemName: "chevron.right").font(.caption2.weight(.bold))
-              }.font(.footnote)
+        ZStack {
+          ForEach(FeedScope.allCases.map(\.request) + ["up"], id: \.self) { scope in
+            if scope == kind || visited.contains(scope), scope != "up" || creator != nil {
+              feed(scope).opacity(scope == kind ? 1 : 0)
+                .allowsHitTesting(scope == kind).accessibilityHidden(scope != kind)
+                .zIndex(scope == kind ? 1 : 0)
             }
-            .piliGlassButton().padding(.vertical, 6)
-            .transition(.opacity.combined(with: .move(edge: .top)))
           }
-          ZStack {
-            ForEach(FeedScope.allCases.map(\.request) + ["up"], id: \.self) { scope in
-              if scope == kind || visited.contains(scope), scope != "up" || creator != nil {
-                feed(scope).opacity(scope == kind ? 1 : 0)
-                  .allowsHitTesting(scope == kind).accessibilityHidden(scope != kind)
-                  .zIndex(scope == kind ? 1 : 0)
-              }
-            }
-            if kind == "up", creator == nil {
+          if kind == "up", creator == nil {
+            ScrollView {
               VStack(spacing: 12) {
+                scrollingHeader(for: "up")
                 ContentUnavailableView("选择一位 UP 主", systemImage: "person.2")
+                  .padding(.top, 48)
                 if position.drawer { Button("打开 UP 主面板") { drawer = true } }
-              }.frame(maxWidth: .infinity, maxHeight: .infinity)
+              }.frame(maxWidth: .infinity)
             }
           }
         }
-      }
-    }
-    .piliSafeAreaBar(edge: .top, spacing: 0) {
-      HStack(spacing: 0) {
-        if position == .leftDrawer { drawerButton.padding(.leading, 12) }
-        UnderlineTabBar(
-          items: FeedScope.allCases.map(\.request) + ["up"], selection: $kind,
-          title: { r in
-            r == "up"
-              ? (creator?.uname ?? "UP 主")
-              : FeedScope.allCases.first { $0.request == r }?.label ?? r
-          },
-          fill: false,
-          reselect: { revisions[kind, default: 0] += 1 })
-        .frame(maxWidth: .infinity, alignment: .leading)
-        if wide {
-          HStack(spacing: 10) { actions(glass: true) }.buttonStyle(.plain).padding(.horizontal, 12)
-        }
-        if position == .rightDrawer { drawerButton.padding(.trailing, 12) }
-      }
-      .padding(.top, wide ? 6 : 0)
-      // An opaque bar from the top of the screen down: the cards scrolled on beneath the scopes
-      // with nothing behind them and showed through between the words.
-      .background {
-        Color(uiColor: .systemBackground).ignoresSafeArea(edges: .top)
-          .overlay(alignment: .bottom) {
-            if position != .top { Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 0.5) }
-          }
       }
     }
     .animation(.snappy(duration: 0.25), value: kind)
@@ -148,6 +111,53 @@ private struct AccountDynamicFeed: View {
       .momentNavigation()
       .task(id: allFollowed) { await directory.configure(uid, all: allFollowed) }
       .task { await directory.profile(uid) }
+  }
+  /// Scope tabs + top UP 主 avatar rail that scroll away naturally with the dynamic feed content.
+  @ViewBuilder private func scrollingHeader(for scope: String) -> some View {
+    VStack(spacing: 0) {
+      HStack(spacing: 0) {
+        if position == .leftDrawer { drawerButton.padding(.leading, 12) }
+        UnderlineTabBar(
+          items: FeedScope.allCases.map(\.request) + ["up"], selection: $kind,
+          title: { r in
+            r == "up"
+              ? (creator?.uname ?? "UP 主")
+              : FeedScope.allCases.first { $0.request == r }?.label ?? r
+          },
+          fill: false,
+          reselect: { revisions[kind, default: 0] += 1 })
+        .frame(maxWidth: .infinity, alignment: .leading)
+        if wide {
+          HStack(spacing: 10) { actions(glass: true) }.buttonStyle(.plain).padding(.horizontal, 12)
+        }
+        if position == .rightDrawer { drawerButton.padding(.trailing, 12) }
+      }
+      .padding(.top, wide ? 6 : 0)
+      if position == .top {
+        FeedPeoplePanel(
+          uid: uid, position: position, selected: kind == "up" ? creator?.mid : nil,
+          model: directory, expandedLive: $expandedLive, select: select, open: open
+        )
+        .buttonStyle(.plain)
+        .frame(height: topRailHeight)
+        Divider()
+      } else {
+        Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 0.5)
+      }
+      if scope == "up", let creator {
+        Button {
+          open(.creator(creator.mid, creator.uname ?? "UP 主"))
+        } label: {
+          HStack(spacing: 4) {
+            Text("进入 \(creator.uname ?? String(creator.mid)) 的空间")
+            Image(systemName: "chevron.right").font(.caption2.weight(.bold))
+          }.font(.footnote)
+        }
+        .piliGlassButton().padding(.vertical, 6)
+        .transition(.opacity.combined(with: .move(edge: .top)))
+      }
+    }
+    .background(Color(uiColor: .systemBackground))
   }
   /// 动态选项, 话题 and 发布动态: in the navigation bar on a phone, at the end of the scopes'
   /// row on a large window.
@@ -220,6 +230,7 @@ private struct AccountDynamicFeed: View {
     let mid = scope == "up" ? creator?.mid : nil
     return PageList(
       empty: "暂无关注动态", dynamicCards: true, active: scope == kind,
+      controls: AnyView(scrollingHeader(for: scope)),
       refreshed: { await directory.refresh(uid, all: allFollowed) }
     ) { cursor in
       var seen = Set<String>()

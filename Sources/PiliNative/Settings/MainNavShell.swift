@@ -2,8 +2,13 @@ import SwiftUI
 import Observation
 import UIKit
 
+@MainActor final class PersonalPageAction: Equatable {
+  var perform: (() -> Void)?
+  static func == (lhs: PersonalPageAction, rhs: PersonalPageAction) -> Bool { lhs === rhs }
+  func callAsFunction() { perform?() }
+}
 private struct ShellContextKey: EnvironmentKey { static let defaultValue: NavigationChrome? = nil }
-private struct ProfileShortcutKey:EnvironmentKey {static let defaultValue:(@MainActor ()->Void)?=nil}
+private struct ProfileShortcutKey: EnvironmentKey { static let defaultValue: PersonalPageAction? = nil }
 private struct ShellTabKey: EnvironmentKey { static let defaultValue: MainTab? = nil }
 private struct HomeSearchCollapseKey: EnvironmentKey { static let defaultValue = false }
 private struct SystemSearchTabKey: EnvironmentKey { static let defaultValue = false }
@@ -16,7 +21,10 @@ extension EnvironmentValues {
     get { self[ShellContextKey.self] }
     set { self[ShellContextKey.self] = newValue }
   }
-  var openPersonalPage:(@MainActor ()->Void)? {get {self[ProfileShortcutKey.self]} set{self[ProfileShortcutKey.self]=newValue}}
+  var openPersonalPage: PersonalPageAction? {
+    get { self[ProfileShortcutKey.self] }
+    set { self[ProfileShortcutKey.self] = newValue }
+  }
   /// A comparable handle rather than a fresh closure, so reading it never counts as a change
   /// (the channel bar re-rendered on every environment pass of the tab view).
   var scrollHomeChannelToTop: HomeChannelTopAction { HomeChannelTopAction(chrome: navChrome) }
@@ -182,7 +190,8 @@ struct HomeChannelTopAction: Equatable {
 
     let before = capture(in: bar, usePresentation: true)
 
-    // First try iOS 26's native UIKit animated property + layout flush.
+    // First try iOS 26's native UIKit animated property + layout flush on the bar only
+    // (avoiding a synchronous full-screen feed relayout while the user is actively scrolling).
     UIView.animate(
       withDuration: 0.48,
       delay: 0,
@@ -192,8 +201,6 @@ struct HomeChannelTopAction: Equatable {
     ) {
       tabs.tabBarMinimizeBehavior = .never
       tabs.updatePropertiesIfNeeded()
-      tabs.view.setNeedsLayout()
-      tabs.view.layoutIfNeeded()
       bar.setNeedsLayout()
       bar.layoutIfNeeded()
     }
@@ -585,16 +592,20 @@ struct MainNavShell: View {
     }
   }
   @State private var shortcut: Shortcut?
+  @State private var personalPageAction = PersonalPageAction()
   /// Content tabs in the user's order; search always uses the system search tab role.
   private var contentTabs: [MainTab] { layout.tabs.filter { $0 != .search } }
   var body: some View {
     let collapseSearch = layout.collapseTop && !voiceOver
+    let _ = {
+      personalPageAction.perform = {
+        if layout.tabs.contains(.mine) { TabCrossfade.run { select(.mine) } } else { shortcut = .profile }
+      }
+    }()
     tabs(collapseSearch: collapseSearch)
     .environment(\.navChrome, chrome)
     .environment(\.usesSystemSearchTab, layout.tabs.contains(.search))
-    .environment(\.openPersonalPage, {
-      if layout.tabs.contains(.mine) { TabCrossfade.run { select(.mine) } } else { shortcut = .profile }
-    })
+    .environment(\.openPersonalPage, personalPageAction)
     .onChange(of: incoming[active]?.id) { _, id in if id != nil { shortcut = nil } }
     .onChange(of: active, initial: true) { _, value in
       chrome.reselect = RootTabReselect()

@@ -431,6 +431,7 @@ final class DashBridge: PictureTimingSource, @unchecked Sendable {
   /// Cancel old fragment transfers that are far from an explicit seek. Cached bytes remain valid.
   func seek(to seconds: Double) {
     guard seconds.isFinite, seconds >= 0 else { return }
+    Task { await buffer.window.cancelAllForecasts() }
     queue.async {
       for (lane, track) in self.tracks {
         var t = 0.0
@@ -649,7 +650,7 @@ final class DashBridge: PictureTimingSource, @unchecked Sendable {
       reply(
         c, hdr.isEmpty ? 200 : 206, body, type: path[1] == "a" ? "audio/mp4" : "video/mp4",
         head: head, length: end - from + 1, extra: hdr)
-    } catch { reply(c, 502) }
+    } catch { if !Task.isCancelled { reply(c, 502) } }
   }
   private func reply(
     _ c: NWConnection, _ code: Int, _ content: Data = Data(), type: String = "text/plain",

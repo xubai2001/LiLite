@@ -1,5 +1,6 @@
 import AVKit
 import SwiftUI
+import UIKit
 
 struct SystemTheater: UIViewControllerRepresentable {
   @AppStorage(SpeedPresets.key) private var speedData = Data()
@@ -153,6 +154,7 @@ struct SystemTheater: UIViewControllerRepresentable {
   func makeUIViewController(context: Context) -> AVPlayerViewController {
     let vc = AVPlayerViewController()
     vc.showsPlaybackControls = showsControls
+    vc.view.isUserInteractionEnabled = showsControls
     context.coordinator.controller = vc
     NotificationCenter.default.addObserver(
       context.coordinator, selector: #selector(Coordinator.pictureInPictureRequested(_:)),
@@ -181,6 +183,7 @@ struct SystemTheater: UIViewControllerRepresentable {
     context.coordinator.presentation = onPresentation
     context.coordinator.failure = pipError
     if vc.showsPlaybackControls != showsControls { vc.showsPlaybackControls = showsControls }
+    if vc.view.isUserInteractionEnabled != showsControls { vc.view.isUserInteractionEnabled = showsControls }
     if vc.player !== player { context.coordinator.abandon(); vc.player = player }
     let targetGravity = PlaybackOption.gravity(pictureGravity ?? gravity)
     if vc.videoGravity != targetGravity { vc.videoGravity = targetGravity }
@@ -265,6 +268,7 @@ struct TheaterSheet: View {
       if closeWhenUpright && UIDevice.current.orientation == .portrait { close() }
     }
     .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+      guard UIApplication.shared.applicationState == .active else { return }
       if closeWhenUpright && UIDevice.current.orientation == .portrait { close() }
     }
     .onDisappear { UIDevice.current.endGeneratingDeviceOrientationNotifications() }

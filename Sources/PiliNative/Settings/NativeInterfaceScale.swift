@@ -40,27 +40,34 @@ struct NativeInterfaceScale: ViewModifier {
   @Environment(\.displayScale) private var pixels
   @Environment(\.piliPixels) private var devicePixels
   @State private var insets = ScaledSafeArea.windowInsets()
-  func body(content: Content) -> some View {
+  @ViewBuilder func body(content: Content) -> some View {
     let factor = InterfaceInteraction.interfaceScale(value)
     let physical = devicePixels ?? pixels
-    // Scaled, the page is laid out larger (or smaller) than the screen around its centre, and
-    // SwiftUI measured its safe area against that oversized frame: shrunk, every page took
-    // hundreds of points of status bar and home indicator, pushing the home feed off the screen.
-    // So it gets the screen's own insets instead, converted to its points.
-    let scaled = factor == 1 ? EdgeInsets() : EdgeInsets(
-      top: insets.top / factor, leading: insets.leading / factor,
-      bottom: insets.bottom / factor, trailing: insets.trailing / factor)
-    InterfaceLayout(factor: factor) {
-      content.environment(\.piliPixels, physical).environment(\.displayScale, physical * factor)
-        // Presented pages are never under the video detail's overlaid header.
-        .environment(\.panelTopInset, 0).environment(\.panelScroll, nil).environment(\.panelBottomInset, 0)
-        .environment(\.interfaceScaled, factor != 1)
-        .safeAreaPadding(scaled)
-        .scaleEffect(factor, anchor: .center)
-    }
-    .ignoresSafeArea(factor == 1 ? [] : .container)
-    .background {
-      if factor != 1 {
+    if factor == 1 {
+      content
+        .environment(\.piliPixels, physical)
+        .environment(\.panelTopInset, 0)
+        .environment(\.panelScroll, nil)
+        .environment(\.panelBottomInset, 0)
+        .environment(\.interfaceScaled, false)
+    } else {
+      // Scaled, the page is laid out larger (or smaller) than the screen around its centre, and
+      // SwiftUI measured its safe area against that oversized frame: shrunk, every page took
+      // hundreds of points of status bar and home indicator, pushing the home feed off the screen.
+      // So it gets the screen's own insets instead, converted to its points.
+      let scaled = EdgeInsets(
+        top: insets.top / factor, leading: insets.leading / factor,
+        bottom: insets.bottom / factor, trailing: insets.trailing / factor)
+      InterfaceLayout(factor: factor) {
+        content.environment(\.piliPixels, physical).environment(\.displayScale, physical * factor)
+          // Presented pages are never under the video detail's overlaid header.
+          .environment(\.panelTopInset, 0).environment(\.panelScroll, nil).environment(\.panelBottomInset, 0)
+          .environment(\.interfaceScaled, true)
+          .safeAreaPadding(scaled)
+          .scaleEffect(factor, anchor: .center)
+      }
+      .ignoresSafeArea(.container)
+      .background {
         ScaledSafeArea { insets = $0 }.allowsHitTesting(false).accessibilityHidden(true)
       }
     }

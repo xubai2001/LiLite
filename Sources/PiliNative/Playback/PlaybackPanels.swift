@@ -215,7 +215,8 @@ struct PlaybackPanels<Surface: View, Info: View, Replies: View>: View {
     .toolbar(.hidden, for: .navigationBar)
     .modifier(HorizontalBarsOnly())
     // Light status bar over the black player; the system's own once it has folded into the bar.
-    .toolbarColorScheme(fold.folded && !playback.playing ? nil : .dark, for: .navigationBar)
+    // Check !playback.playing first so scrolling while playing never subscribes PlaybackPanels.body to fold.folded.
+    .toolbarColorScheme(!playback.playing && fold.folded ? nil : .dark, for: .navigationBar)
     .onReceive(model.$playing.combineLatest(model.$hasPlayed, model.$pictureSize)
       .map { PanelPlaybackState(playing: $0.0, hasPlayed: $0.1, pictureSize: $0.2) }.removeDuplicates()) {
         if playback != $0 { playback = $0 }
@@ -458,6 +459,7 @@ struct PlaybackPanels<Surface: View, Info: View, Replies: View>: View {
         .recordsInlinePlayerFrame(model.engine)
         .overlay(alignment: .topLeading) { headerButtons }
         .opacity(inlinePlayerCovered ? 0 : 1).background(.black)
+        .backSwipeExclusion()
         .cardZoomHero()
       HStack(alignment: .top, spacing: 0) {
         squareColumn(0, trailing: true) { info() }

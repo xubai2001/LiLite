@@ -1,6 +1,6 @@
 import Foundation
 
-struct ResumePoint: Codable {
+struct ResumePoint: Codable, Sendable {
   let seconds: Double
   let modified: Date
 }
@@ -17,21 +17,52 @@ struct ResumePoint: Codable {
     let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     return base.appendingPathComponent("resume-points.json")
   }()
-  private static var points: [String: ResumePoint] = load()
+  private static var points: [String: ResumePoint] = [:]
+  private static var loaded = false
+  private static var loading = false
+  private static var forgotten = false
+  private static var touched = Set<String>()
 
-  private static func load() -> [String: ResumePoint] {
-    if let data = try? Data(contentsOf: file),
-      let saved = try? JSONDecoder().decode([String: ResumePoint].self, from: data)
-    {
-      return saved
+  /// Preload saved resume points on the background disk queue so opening a video never stalls MainActor.
+  static func prewarm() {
+    guard !loaded, !loading else { return }
+    loading = true
+    let legacyData = UserDefaults.standard.data(forKey: key)
+    disk.async {
+      var diskPoints: [String: ResumePoint]?
+      var migratedLegacy = false
+      if let data = try? Data(contentsOf: file),
+        let saved = try? JSONDecoder().decode([String: ResumePoint].self, from: data)
+      {
+        diskPoints = saved
+      } else if let legacyData,
+        let saved = try? JSONDecoder().decode([String: ResumePoint].self, from: legacyData)
+      {
+        diskPoints = saved
+        migratedLegacy = true
+      }
+      let loadedPoints = diskPoints
+      let didMigrate = migratedLegacy
+      Task { @MainActor in
+        loading = false
+        guard !forgotten else {
+          loaded = true
+          return
+        }
+        loaded = true
+        if let loadedPoints {
+          for (k, v) in loadedPoints where !touched.contains(k) {
+            points[k] = v
+          }
+          if didMigrate {
+            save(points)
+            UserDefaults.standard.removeObject(forKey: key)
+          } else if !touched.isEmpty {
+            save(points)
+          }
+        }
+      }
     }
-    let defaults = UserDefaults.standard
-    guard let data = defaults.data(forKey: key),
-      let saved = try? JSONDecoder().decode([String: ResumePoint].self, from: data)
-    else { return [:] }
-    save(saved)
-    defaults.removeObject(forKey: key)
-    return saved
   }
   private static func save(_ snapshot: [String: ResumePoint]) {
     disk.async {
@@ -43,16 +74,25 @@ struct ResumePoint: Codable {
   }
   static func id(_ cid: Int64, account: String?) -> String { "\(account ?? "guest"):\(cid)" }
   static func forgetStoredPoints() {
+    forgotten = true
+    loaded = true
     points.removeAll()
+    touched.removeAll()
     UserDefaults.standard.removeObject(forKey: key)
     disk.async { try? FileManager.default.removeItem(at: file) }
   }
-  static func read(_ key: String) -> Double { enabled ? points[key]?.seconds ?? 0 : 0 }
+  static func read(_ key: String) -> Double {
+    prewarm()
+    return enabled ? points[key]?.seconds ?? 0 : 0
+  }
   static var enabled: Bool {
     UserDefaults.standard.object(forKey: "play.remember") as? Bool ?? true
   }
   static func store(_ id: String, seconds: Double, duration: Double) {
     guard enabled, seconds.isFinite, duration.isFinite, duration > 0, seconds >= 2 else { return }
+    prewarm()
+    forgotten = false
+    touched.insert(id)
     if seconds > duration - 4 {
       points[id] = nil
     } else {
@@ -63,6 +103,6 @@ struct ResumePoint: Codable {
         points[p.key] = nil
       }
     }
-    save(points)
+    if loaded { save(points) }
   }
 }

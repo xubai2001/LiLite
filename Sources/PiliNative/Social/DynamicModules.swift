@@ -98,8 +98,26 @@ struct MomentFilterFields {
   }
 }
 struct MomentListFilter {
+  private static let regexLock = NSLock()
+  nonisolated(unsafe) private static var cachedRegex: (pattern: String, expr: NSRegularExpression)?
   let hideGoods:Bool,regex:NSRegularExpression?
-  init(goods:Bool,pattern:String)throws{hideGoods=goods;regex=pattern.isEmpty ? nil:try NSRegularExpression(pattern:pattern,options:.caseInsensitive)}
+  init(goods:Bool,pattern:String)throws{
+    hideGoods = goods
+    if pattern.isEmpty {
+      regex = nil
+    } else {
+      let existing: NSRegularExpression? = Self.regexLock.withLock {
+        Self.cachedRegex?.pattern == pattern ? Self.cachedRegex?.expr : nil
+      }
+      if let existing {
+        regex = existing
+      } else {
+        let compiled = try NSRegularExpression(pattern: pattern, options: .caseInsensitive)
+        Self.regexLock.withLock { Self.cachedRegex = (pattern, compiled) }
+        regex = compiled
+      }
+    }
+  }
   static func current(_ d:UserDefaults = .standard)throws->Self{try .init(goods:d.bool(forKey:"social.hideGoods"),pattern:d.string(forKey:"social.dynamicRegex") ?? "")}
   func accepts(texts:[String],goods:Bool)->Bool{
     if hideGoods && goods{return false};guard let regex else{return true}
