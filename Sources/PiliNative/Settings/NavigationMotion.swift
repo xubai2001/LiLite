@@ -144,6 +144,63 @@ private let debugAnimationSpeed = ProcessInfo.processInfo.environment["PILI_ANIM
     }
   }
 
+  private static func clearTree(_ view: UIView, touched: inout Set<ObjectIdentifier>) {
+    if let list = view as? UICollectionView {
+      let selectedPaths = list.indexPathsForSelectedItems ?? []
+      for row in selectedPaths {
+        if let cell = list.cellForItem(at: row) { touched.insert(ObjectIdentifier(cell)) }
+        list.deselectItem(at: row, animated: false)
+      }
+      for cell in list.visibleCells {
+        let id = ObjectIdentifier(cell)
+        let wasMarked = cell.isHighlighted || cell.isSelected || touched.contains(id)
+        if wasMarked { touched.insert(id) }
+        if cell.isHighlighted { cell.isHighlighted = false }
+        if cell.isSelected { cell.isSelected = false }
+        cell.setNeedsUpdateConfiguration()
+        cell.setNeedsLayout()
+        cell.layoutIfNeeded()
+        if wasMarked {
+          stripLayerAnimations(cell)
+        } else {
+          // Even if UIKit already flipped isSelected back to false (or deselected while offscreen),
+          // iOS 26 Liquid Glass cells can hold an in-flight HDR highlight on background/chrome subviews.
+          cell.layer.removeAllAnimations()
+          for sub in cell.subviews where sub !== cell.contentView {
+            stripLayerAnimations(sub)
+          }
+        }
+      }
+    } else if let table = view as? UITableView {
+      let selectedPaths = table.indexPathsForSelectedRows ?? []
+      for row in selectedPaths {
+        if let cell = table.cellForRow(at: row) { touched.insert(ObjectIdentifier(cell)) }
+        table.deselectRow(at: row, animated: false)
+      }
+      for cell in table.visibleCells {
+        let id = ObjectIdentifier(cell)
+        let wasMarked = cell.isHighlighted || cell.isSelected || touched.contains(id)
+        if wasMarked { touched.insert(id) }
+        if cell.isHighlighted { cell.isHighlighted = false }
+        if cell.isSelected { cell.isSelected = false }
+        cell.setNeedsUpdateConfiguration()
+        cell.setNeedsLayout()
+        cell.layoutIfNeeded()
+        if wasMarked {
+          stripLayerAnimations(cell)
+        } else {
+          cell.layer.removeAllAnimations()
+          for sub in cell.subviews where sub !== cell.contentView {
+            stripLayerAnimations(sub)
+          }
+        }
+      }
+    } else if let control = view as? UIControl, control.isHighlighted {
+      control.isHighlighted = false
+    }
+    for sub in view.subviews { clearTree(sub, touched: &touched) }
+  }
+
   /// Synchronously clears all selected/highlighted list rows and stuck iOS 26 HDR press/selection
   /// highlight animations without creating new CoreAnimation transactions.
   /// Returns the identifiers of cells that were selected or highlighted so post-window passes can
@@ -155,63 +212,9 @@ private let debugAnimationSpeed = ProcessInfo.processInfo.environment["PILI_ANIM
     guard let root = page?.viewIfLoaded else { return extraMarked }
     var touched = extraMarked
     UIView.performWithoutAnimation {
-      func visit(_ view: UIView) {
-        if let list = view as? UICollectionView {
-          let selectedPaths = list.indexPathsForSelectedItems ?? []
-          for row in selectedPaths {
-            if let cell = list.cellForItem(at: row) { touched.insert(ObjectIdentifier(cell)) }
-            list.deselectItem(at: row, animated: false)
-          }
-          for cell in list.visibleCells {
-            let id = ObjectIdentifier(cell)
-            let wasMarked = cell.isHighlighted || cell.isSelected || touched.contains(id)
-            if wasMarked { touched.insert(id) }
-            if cell.isHighlighted { cell.isHighlighted = false }
-            if cell.isSelected { cell.isSelected = false }
-            cell.setNeedsUpdateConfiguration()
-            cell.setNeedsLayout()
-            cell.layoutIfNeeded()
-            if wasMarked {
-              stripLayerAnimations(cell)
-            } else {
-              // Even if UIKit already flipped isSelected back to false (or deselected while offscreen),
-              // iOS 26 Liquid Glass cells can hold an in-flight HDR highlight on background/chrome subviews.
-              cell.layer.removeAllAnimations()
-              for sub in cell.subviews where sub !== cell.contentView {
-                stripLayerAnimations(sub)
-              }
-            }
-          }
-        } else if let table = view as? UITableView {
-          let selectedPaths = table.indexPathsForSelectedRows ?? []
-          for row in selectedPaths {
-            if let cell = table.cellForRow(at: row) { touched.insert(ObjectIdentifier(cell)) }
-            table.deselectRow(at: row, animated: false)
-          }
-          for cell in table.visibleCells {
-            let id = ObjectIdentifier(cell)
-            let wasMarked = cell.isHighlighted || cell.isSelected || touched.contains(id)
-            if wasMarked { touched.insert(id) }
-            if cell.isHighlighted { cell.isHighlighted = false }
-            if cell.isSelected { cell.isSelected = false }
-            cell.setNeedsUpdateConfiguration()
-            cell.setNeedsLayout()
-            cell.layoutIfNeeded()
-            if wasMarked {
-              stripLayerAnimations(cell)
-            } else {
-              cell.layer.removeAllAnimations()
-              for sub in cell.subviews where sub !== cell.contentView {
-                stripLayerAnimations(sub)
-              }
-            }
-          }
-        } else if let control = view as? UIControl, control.isHighlighted {
-          control.isHighlighted = false
-        }
-        for sub in view.subviews { visit(sub) }
+      MainActor.assumeIsolated {
+        clearTree(root, touched: &touched)
       }
-      visit(root)
     }
     return touched
   }
