@@ -57,7 +57,7 @@ jobs:
 
           if [ -z "$IPA_SRC" ]; then
             echo "No IPA in prerelease yet; fetching latest successful build-ios.yml artifact..."
-            RUN_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?status=success&per_page=20" \
+            RUN_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?status=success&per_page=50" \
               --jq '[.workflow_runs[] | select(.path == ".github/workflows/build-ios.yml")][0] | {id: .id, sha: .head_sha, branch: .head_branch}')
             RUN_ID=$(echo "$RUN_JSON" | jq -r '.id // empty')
             RUN_SHA=$(echo "$RUN_JSON" | jq -r '.sha // empty')
@@ -88,17 +88,33 @@ jobs:
               > "$WORK/pre-notes.md"
 
             if gh release view prerelease -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              OLD_PRE_ASSETS=$(gh release view prerelease -R "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')
+              while IFS= read -r old; do
+                [ -n "$old" ] || continue
+                if [ "$old" != "$PRE_NAME" ]; then
+                  gh release delete-asset prerelease "$old" -R "${GITHUB_REPOSITORY}" --yes || true
+                fi
+              done <<< "$OLD_PRE_ASSETS"
               gh release upload prerelease "$WORK/${PRE_NAME}" -R "${GITHUB_REPOSITORY}" --clobber
               gh release edit prerelease -R "${GITHUB_REPOSITORY}" \
                 --prerelease \
                 --title "LiLite iOS 26 预览版 (prerelease)" \
                 --notes-file "$WORK/pre-notes.md"
+              echo "Populated prerelease with ${PRE_NAME}."
             else
-              gh release create prerelease "$WORK/${PRE_NAME}" -R "${GITHUB_REPOSITORY}" \
+              if ! gh release create prerelease "$WORK/${PRE_NAME}" -R "${GITHUB_REPOSITORY}" \
                 --prerelease \
                 --target "${RUN_SHA}" \
                 --title "LiLite iOS 26 预览版 (prerelease)" \
-                --notes-file "$WORK/pre-notes.md"
+                --notes-file "$WORK/pre-notes.md"; then
+                DEFAULT_BRANCH=$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.default_branch')
+                echo "Falling back to creating prerelease tag on default branch (${DEFAULT_BRANCH})..."
+                gh release create prerelease "$WORK/${PRE_NAME}" -R "${GITHUB_REPOSITORY}" \
+                  --prerelease \
+                  --target "${DEFAULT_BRANCH}" \
+                  --title "LiLite iOS 26 预览版 (prerelease)" \
+                  --notes-file "$WORK/pre-notes.md"
+              fi
             fi
           fi
 
@@ -119,16 +135,23 @@ jobs:
 
           if [ "$FOUND_RELEASE" = "1" ]; then
             OLD_ASSETS=$(gh release view "$TAG" -R "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')
-            for old in $OLD_ASSETS; do
+            while IFS= read -r old; do
+              [ -n "$old" ] || continue
               if [ "$old" != "$ASSET_NAME" ]; then
                 gh release delete-asset "$TAG" "$old" -R "${GITHUB_REPOSITORY}" --yes || true
               fi
-            done
+            done <<< "$OLD_ASSETS"
             gh release upload "$TAG" "$ASSET_PATH" -R "${GITHUB_REPOSITORY}" --clobber
-            EDIT_ARGS=(--prerelease=false --latest)
-            if [ -n "$INPUT_TITLE" ]; then EDIT_ARGS+=(--title "$INPUT_TITLE"); fi
-            if [ -n "$INPUT_NOTES" ]; then EDIT_ARGS+=(--notes "$INPUT_NOTES"); fi
-            gh release edit "$TAG" -R "${GITHUB_REPOSITORY}" "${EDIT_ARGS[@]}"
+
+            REL_FLAGS=$(gh release view "$TAG" -R "${GITHUB_REPOSITORY}" --json isPrerelease,isDraft --jq '[.isPrerelease, .isDraft] | @tsv')
+            IS_PRE=$(echo "$REL_FLAGS" | cut -f1)
+            IS_DRAFT=$(echo "$REL_FLAGS" | cut -f2)
+            if [ -n "$INPUT_TITLE" ] || [ -n "$INPUT_NOTES" ] || [ "$IS_PRE" = "true" ] || [ "$IS_DRAFT" = "true" ]; then
+              EDIT_ARGS=(--prerelease=false --draft=false --latest)
+              if [ -n "$INPUT_TITLE" ]; then EDIT_ARGS+=(--title "$INPUT_TITLE"); fi
+              if [ -n "$INPUT_NOTES" ]; then EDIT_ARGS+=(--notes "$INPUT_NOTES"); fi
+              gh release edit "$TAG" -R "${GITHUB_REPOSITORY}" "${EDIT_ARGS[@]}"
+            fi
           else
             TITLE="${INPUT_TITLE:-LiLite ${TAG}}"
             NOTES="${INPUT_NOTES:-由最新 prerelease 预发布版本晋升生成的正式安装包。}"
