@@ -9,17 +9,10 @@ import SwiftUI
   @State private var restoredFaceData: Data?
   @UIApplicationDelegateAdaptor(DownloadLifecycle.self) private var appDelegate
   @StateObject private var accounts = AccountContext()
-  @StateObject private var indicators = UnreadIndicators()
+  /// Kept non-observed at the app root so unread count ticks never re-evaluate the whole window.
+  @State private var indicators = UnreadIndicators()
   @AppStorage(VipExperience.autoKey) private var autoVipExperience = true
   @AppStorage(HighRefreshRate.key) private var force120 = false
-  @AppStorage("badge.dynamicMode") private var dynBadge = 2
-  @AppStorage("badge.messageMode") private var msgBadge = 2
-  @AppStorage("badge.messageMask") private var mask = UnreadTotals.allMask
-  @AppStorage("inbox.hideLikes") private var hideLikeNotices = false
-  private var visibleMask: Int { UnreadTotals.visibleMask(mask,hideLikes:hideLikeNotices) }
-  @AppStorage("badge.periodic") private var periodic = true
-  @AppStorage("badge.minutes") private var minutes = 5
-  @State private var badgeRevision = 0
   private let sleepTimer = PlaybackSleepTimer.shared
   @Environment(\.scenePhase) private var phase
   @AppStorage(NavigationLayout.key) private var layoutData = Data()
@@ -34,46 +27,27 @@ import SwiftUI
     homeRevision &+= 1
   }
   @AppStorage("appearance") private var appearance = "system"
-  private func badge(_ tab: MainTab) -> Text? {
-    let m = tab == .mine
-    if !m && tab != .dynamics { return nil }
-    return UnreadTotals.label(
-      indicators.count(for: accounts.state.active, messages: m), mode: m ? msgBadge : dynBadge
-    ).map { Text(verbatim: $0) }
-  }
   var body: some Scene {
     WindowGroup {
       let layout = NavigationLayout.read(layoutData)
       let typeface = restoredFaceData == faceData ? TypefaceChoice.decode(faceData) : .standard
-      MainNavShell(layout: layout, badge: badge, active: $active, incoming: $incoming).id(homeRevision)
+      MainNavShell(layout: layout, active: $active, incoming: $incoming).id(homeRevision)
         .onReceive(NotificationCenter.default.publisher(for: AppLinkPage.returnHome)) { _ in returnHome(layout) }
         .onChange(of: layout) { _, new in if !new.tabs.contains(active) { active = new.launch } }
         .id(
           accounts.state.active
         )
         .piliToastHost()
-        .onReceive(NotificationCenter.default.publisher(for: .piliUnreadChanged)) { _ in
-          badgeRevision += 1
-        }
         .task(id: "\(accounts.state.active ?? ""):\(phase == .active):\(autoVipExperience)") {
           if phase == .active, autoVipExperience {
             await VipExperienceCoordinator.shared.run(account: accounts.state.active)
           }
         }
-        .task(
-          id: [
-            accounts.state.active ?? "", String(phase == .active), active.rawValue,
-            String(layout.tabs.contains(.dynamics)), String(visibleMask), String(dynBadge),
-            String(msgBadge),
-            String(periodic), String(minutes), String(badgeRevision),
-          ].joined(separator: ":")
-        ) {
-          await indicators.track(
-            uid: accounts.state.active, active: phase == .active,
-            showMessages: msgBadge != 0 && visibleMask != 0,
-            showDynamics: dynBadge != 0 && layout.tabs.contains(.dynamics) && active != .dynamics,
-            mask: visibleMask, periodic: periodic, minutes: minutes)
-        }.environment(
+        .modifier(UnreadTrackerModifier(
+          indicators: indicators, uid: accounts.state.active, sceneActive: phase == .active,
+          activeTab: active, hasDynamicsTab: layout.tabs.contains(.dynamics)
+        ))
+        .environment(
           \.piliTypeface, typeface
         ).font(typeface.font(.body))
         .onReceive(sleepTimer.$homeRevision.dropFirst().removeDuplicates()) { _ in returnHome(layout) }
@@ -89,6 +63,7 @@ import SwiftUI
         .modifier(SleepExitStatus())
         .modifier(NightCanvas())
         .modifier(ImageDisplaySource())
+        .modifier(SocialDisplaySource())
         .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
         .modifier(NativeTheme()).modifier(UpdatePrompt())
         .onChange(of: accounts.state.active, initial: true) { previous, uid in
@@ -141,5 +116,44 @@ import SwiftUI
         }
       }
     }
+  }
+}
+
+/// Runs unread notification polling in a dedicated leaf modifier so unread-count updates and
+/// badge setting changes never invalidate `PiliNativeApp.body`.
+private struct UnreadTrackerModifier: ViewModifier {
+  let indicators: UnreadIndicators
+  let uid: String?
+  let sceneActive: Bool
+  let activeTab: MainTab
+  let hasDynamicsTab: Bool
+  @AppStorage("badge.dynamicMode") private var dynBadge = 2
+  @AppStorage("badge.messageMode") private var msgBadge = 2
+  @AppStorage("badge.messageMask") private var mask = UnreadTotals.allMask
+  @AppStorage("inbox.hideLikes") private var hideLikeNotices = false
+  @AppStorage("badge.periodic") private var periodic = true
+  @AppStorage("badge.minutes") private var minutes = 5
+  @State private var badgeRevision = 0
+
+  private var visibleMask: Int { UnreadTotals.visibleMask(mask, hideLikes: hideLikeNotices) }
+
+  func body(content: Content) -> some View {
+    content
+      .onReceive(NotificationCenter.default.publisher(for: .piliUnreadChanged)) { _ in
+        badgeRevision &+= 1
+      }
+      .task(
+        id: [
+          uid ?? "", String(sceneActive), activeTab.rawValue,
+          String(hasDynamicsTab), String(visibleMask), String(dynBadge),
+          String(msgBadge), String(periodic), String(minutes), String(badgeRevision),
+        ].joined(separator: ":")
+      ) {
+        await indicators.track(
+          uid: uid, active: sceneActive,
+          showMessages: msgBadge != 0 && visibleMask != 0,
+          showDynamics: dynBadge != 0 && hasDynamicsTab && activeTab != .dynamics,
+          mask: visibleMask, periodic: periodic, minutes: minutes)
+      }
   }
 }

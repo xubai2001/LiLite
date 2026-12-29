@@ -59,7 +59,17 @@ struct SystemTheater: UIViewControllerRepresentable {
     /// Picture in picture started from the app's own button, on the player view controller's
     /// layer, so the app never has to show AVKit's controls (and their big play button).
     weak var controller: AVPlayerViewController?
+    var readyObservation: NSKeyValueObservation?
+    var lastSpeedData: Data?
     var manualPiP: AVPictureInPictureController?
+    func observeDisplayReadiness(_ vc: AVPlayerViewController) {
+      readyObservation?.invalidate()
+      readyObservation = vc.observe(\.isReadyForDisplay, options: [.initial, .new]) { vc, _ in
+        Task { @MainActor in
+          VideoFrameReadiness.shared.update(ready: vc.isReadyForDisplay, for: vc.player, item: vc.player?.currentItem)
+        }
+      }
+    }
     @objc func pictureInPictureRequested(_ note: Notification) {
       guard let vc = controller, let requested = note.object as AnyObject?, requested === vc.player else { return }
       if manualPiP == nil, let layer = Self.playerLayer(in: vc.view.layer) {
@@ -165,6 +175,7 @@ struct SystemTheater: UIViewControllerRepresentable {
     vc.delegate = context.coordinator
     vc.videoGravity = PlaybackOption.gravity(pictureGravity ?? gravity)
     if !live {
+      context.coordinator.lastSpeedData = speedData
       vc.speeds = SpeedPresets.decode(speedData).map {
         AVPlaybackSpeed(rate: Float($0), localizedName: $0.formatted() + "×")
       }
@@ -174,6 +185,7 @@ struct SystemTheater: UIViewControllerRepresentable {
     vc.player = player
     vc.allowsPictureInPicturePlayback = true
     vc.canStartPictureInPictureAutomaticallyFromInline = autoPiP
+    context.coordinator.observeDisplayReadiness(vc)
     configurePresentation(vc, coordinator: context.coordinator)
     return vc
   }
@@ -190,12 +202,16 @@ struct SystemTheater: UIViewControllerRepresentable {
     if vc.canStartPictureInPictureAutomaticallyFromInline != autoPiP {
       vc.canStartPictureInPictureAutomaticallyFromInline = autoPiP
     }
-    let speeds = SpeedPresets.decode(speedData)
-    if !live && vc.speeds.map(\.rate) != speeds.map(Float.init) {
-      vc.speeds = speeds.map {
-        AVPlaybackSpeed(rate: Float($0), localizedName: $0.formatted() + "×")
+    if !live && context.coordinator.lastSpeedData != speedData {
+      context.coordinator.lastSpeedData = speedData
+      let speeds = SpeedPresets.decode(speedData)
+      if vc.speeds.map(\.rate) != speeds.map(Float.init) {
+        vc.speeds = speeds.map {
+          AVPlaybackSpeed(rate: Float($0), localizedName: $0.formatted() + "×")
+        }
       }
     }
+    VideoFrameReadiness.shared.update(ready: vc.isReadyForDisplay, for: vc.player, item: vc.player?.currentItem)
     configurePresentation(vc, coordinator: context.coordinator)
   }
   private func configurePresentation(_ vc: AVPlayerViewController, coordinator: Coordinator) {
@@ -204,6 +220,8 @@ struct SystemTheater: UIViewControllerRepresentable {
     coordinator.configureOverlay(overlay, in: vc)
   }
   static func dismantleUIViewController(_ vc: AVPlayerViewController, coordinator: Coordinator) {
+    coordinator.readyObservation?.invalidate()
+    coordinator.readyObservation = nil
     coordinator.abandon(); coordinator.closeTiming(); coordinator.configureOverlay(nil, in: vc)
   }
 }
@@ -381,7 +399,7 @@ struct TheaterSheet: View {
           ZStack(alignment: .bottom) {
             if showBullets {
               BulletOverlay(
-                items: model.bullets, time: model.seconds, revision: model.revision,
+                items: model.bullets, revision: model.revision,
                 clock: model.engine, inspector: bulletInspector,
                 fullscreen: true)
             }

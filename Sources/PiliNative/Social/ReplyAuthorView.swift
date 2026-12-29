@@ -37,7 +37,8 @@ extension ReplyAuthor {
 struct ReplyAvatar: View {
   let member: ReplyAuthor?
   var size: CGFloat = 32
-  @AppStorage("appearance.decorate") private var decorate = true
+  @Environment(\.socialDisplay) private var envSocialDisplay
+  private var decorate: Bool { (envSocialDisplay ?? .stored).decorate }
   var body: some View {
     ZStack {
       let frame = decorate ? member?.pendant.flatMap(httpsURL) : nil
@@ -85,7 +86,8 @@ struct ReplyAuthorLabel: View {
   var showsAvatar = true
   /// The name's colour for members without 年度大会员 (grey in comment rows, as officially).
   var plainName: Color = .primary
-  @AppStorage("live.medal") private var showMedal = true
+  @Environment(\.socialDisplay) private var envSocialDisplay
+  private var showMedal: Bool { (envSocialDisplay ?? .stored).showMedal }
   var body: some View {
     HStack(spacing: 6) {
       if showsAvatar { ReplyAvatar(member: member) }
@@ -140,7 +142,8 @@ struct ReplyCardBadge: View {
   static let art: CGFloat = 111
   /// Narrower author rows show no card, as in the official client.
   static let minimumRow: CGFloat = 244
-  @AppStorage("appearance.decorate") private var decorate = true
+  @Environment(\.socialDisplay) private var envSocialDisplay
+  private var decorate: Bool { (envSocialDisplay ?? .stored).decorate }
   /// #RRGGBB or #AARRGGBB.
   private static func color(_ raw: String) -> Color? {
     let hex = raw.hasPrefix("#") ? String(raw.dropFirst()) : raw

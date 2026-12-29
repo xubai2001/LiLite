@@ -4,7 +4,9 @@ import PiliWire
 
 @MainActor final class LiveChat: ObservableObject {
   @Published var lines: [LiveLine] = []
+  @Published private(set) var visibleLines: [LiveLine] = []
   @Published var status: String?
+  private var shield: LiveShield?
   private var socket: URLSessionWebSocketTask?
   private var generation = UUID()
   private var heartbeat: Task<Void, Never>?
@@ -18,6 +20,17 @@ import PiliWire
   private var paidSeed: Task<Void, Never>?, overlayExpiry: Task<Void, Never>?
   private var room: Int64?, reader: String?, inFullScreen = false
   private var display: SuperChatDisplay = .current
+
+  func setShield(_ value: LiveShield?) {
+    guard shield != value else { return }
+    shield = value
+    rebuildVisibleLines()
+  }
+
+  private func rebuildVisibleLines() {
+    let filtered = shield.map { s in lines.filter { !s.hides($0) } } ?? lines
+    visibleLines = filtered
+  }
   func presentation(_ full: Bool) {
     inFullScreen = full
     if !full {
@@ -34,6 +47,7 @@ import PiliWire
       paid = SuperChatLedger()
       paidIssue = nil
       lines.removeAll { $0.paidID != nil }
+      rebuildVisibleLines()
     } else if old == .hidden {
       loadPaid()
     }
@@ -68,10 +82,12 @@ import PiliWire
     loadPaid()
     let gen = generation
     lines = []
+    visibleLines = []
     status = nil
     async let configRequest = BiliAPI.shared.chatConfig(id, reader: accountID)
     if let seed = try? await BiliAPI.shared.recentChat(id, reader: accountID), gen == generation {
       lines = seed
+      rebuildVisibleLines()
     }
     guard gen == generation, !Task.isCancelled else { return }
     popularity = nil; watched = nil; online = nil; roomTitle = nil
@@ -148,7 +164,9 @@ import PiliWire
         } onCancel: { decoding.cancel() }
         guard gen == generation, !Task.isCancelled else { return }
         var nextLines = lines
+        var nextVisible = visibleLines
         var linesChanged = false
+        var visibleChanged = false
         for frame in frames {
           switch frame {
           case .authenticated:
@@ -173,15 +191,21 @@ import PiliWire
             case .online(let value): if online != value { online = value }
             }
           case .line, .paid, .ignored:
-            if appendEvent(frame, to: &nextLines) { linesChanged = true }
+            let delta = appendEvent(frame, to: &nextLines, visible: &nextVisible)
+            if delta.lines { linesChanged = true }
+            if delta.visible { visibleChanged = true }
           }
         }
         if linesChanged { lines = nextLines }
+        if visibleChanged { visibleLines = nextVisible }
       }
     }
   }
-  private func appendEvent(_ event: LiveChatEvent, to lines: inout [LiveLine]) -> Bool {
+  private func appendEvent(
+    _ event: LiveChatEvent, to lines: inout [LiveLine], visible: inout [LiveLine]
+  ) -> (lines: Bool, visible: Bool) {
     var changed = false
+    var visChanged = false
     if case .line(let line) = event {
       if line.sourceID == nil
         || !lines.suffix(250).contains(where: { $0.sourceID == line.sourceID && $0.uid == line.uid }
@@ -189,6 +213,10 @@ import PiliWire
       {
         lines.append(line)
         changed = true
+        if shield?.hides(line) != true {
+          visible.append(line)
+          visChanged = true
+        }
       }
     } else if display != .hidden, case .paid(let event) = event {
       let show =
@@ -199,9 +227,13 @@ import PiliWire
       if display == .current { paid.trimExpired(at: now) }
       let oldID = paid.featured?.id
       if let m = paid.accept(event, now: now, fullscreen: show) {
-        lines.append(
-          .init(name: m.name, text: m.text, highlight: true, uid: m.uid, paidID: m.id, room: room))
+        let entry = LiveLine(name: m.name, text: m.text, highlight: true, uid: m.uid, paidID: m.id, room: room)
+        lines.append(entry)
         changed = true
+        if shield?.hides(entry) != true {
+          visible.append(entry)
+          visChanged = true
+        }
       }
       if oldID != paid.featured?.id {
         overlayExpiry?.cancel()
@@ -218,13 +250,20 @@ import PiliWire
         let count = lines.count
         lines.removeAll { $0.paidID.map(gone.contains) == true }
         changed = changed || count != lines.count
+        let visCount = visible.count
+        visible.removeAll { $0.paidID.map(gone.contains) == true }
+        visChanged = visChanged || visCount != visible.count
       }
     }
     if lines.count > 250 {
       lines.removeFirst(lines.count - 250)
       changed = true
     }
-    return changed
+    if visible.count > 250 {
+      visible.removeFirst(visible.count - 250)
+      visChanged = true
+    }
+    return (changed, visChanged)
   }
   func close() {
     watched = nil; online = nil; roomTitle = nil; popularity = nil

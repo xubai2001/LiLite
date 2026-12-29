@@ -87,7 +87,7 @@ struct LiveTrackView: View {
   }
   var body: some View {
     BulletOverlay(
-      items: timeline.entries.map(\.bullet), time: 0, revision: timeline.revision,
+      items: timeline.entries.map(\.bullet), revision: timeline.revision,
       clock: player, inspector: inspector, fullscreen: fullscreen
     )
     .onAppear { timeline.update(lines: chat.lines, player: player, shield: shield, fresh: true) }

@@ -86,21 +86,103 @@ private struct GalleryFeedback: ViewModifier {
     } message: { Text(owner.issue ?? "") }
   }
 }
+/// Shared gallery presentation payload hoisted once per `PiliNavigationStack`, avoiding 9
+/// `.fullScreenCover` + 9 `.piliSheet` + 9 `GalleryOwner` instances on every 9-photo dynamic post.
+struct GalleryViewerPayload: Identifiable {
+  let id = UUID()
+  let photos: [GalleryPicture]
+  let index: Int
+  let sourceID: UUID
+}
+struct GallerySheetPayload: Identifiable {
+  let id = UUID()
+  let photos: [GalleryPicture]
+  let index: Int
+}
+@MainActor final class GalleryHostHandle: Equatable {
+  let zoom: Namespace.ID
+  let presentViewer: (GalleryViewerPayload) -> Void
+  let presentSheet: (GallerySheetPayload) -> Void
+  init(
+    zoom: Namespace.ID,
+    presentViewer: @escaping (GalleryViewerPayload) -> Void,
+    presentSheet: @escaping (GallerySheetPayload) -> Void
+  ) {
+    self.zoom = zoom
+    self.presentViewer = presentViewer
+    self.presentSheet = presentSheet
+  }
+  nonisolated static func == (lhs: GalleryHostHandle, rhs: GalleryHostHandle) -> Bool {
+    lhs === rhs
+  }
+}
+private struct GalleryHostKey: EnvironmentKey { static let defaultValue: GalleryHostHandle? = nil }
+extension EnvironmentValues {
+  var galleryHost: GalleryHostHandle? {
+    get { self[GalleryHostKey.self] }
+    set { self[GalleryHostKey.self] = newValue }
+  }
+}
+struct GalleryViewerPresenter: ViewModifier {
+  @Namespace private var zoom
+  @State private var viewer: GalleryViewerPayload?
+  @State private var sheet: GallerySheetPayload?
+  @State private var handle: GalleryHostHandle?
+
+  func body(content: Content) -> some View {
+    let resolved = handle ?? GalleryHostHandle(
+      zoom: zoom,
+      presentViewer: { viewer = $0 },
+      presentSheet: { sheet = $0 }
+    )
+    content
+      .environment(\.galleryHost, resolved)
+      .onAppear { if handle == nil { handle = resolved } }
+      .fullScreenCover(item: $viewer) { payload in
+        GalleryViewer(payload.photos, index: payload.index) { viewer = nil }
+          .galleryZoomTransition(payload.sourceID, in: zoom)
+      }
+      .piliSheet(item: $sheet) { payload in
+        PiliNavigationStack {
+          NativeGallery(payload.photos, index: payload.index).toolbar { Button("关闭") { sheet = nil } }
+        }.presentationDetents([.medium, .large])
+      }
+  }
+}
+
+private struct GalleryContextMenuModifier: ViewModifier {
+  let photos: [GalleryPicture]
+  let index: Int
+  let openSheet: () -> Void
+  @StateObject private var owner = GalleryOwner()
+
+  func body(content: Content) -> some View {
+    content.contextMenu {
+      Button("查看图片", action: openSheet)
+      Button("复制图片地址") { UIPasteboard.general.url = photos[index].url }
+      GalleryActions(photos: photos, index: index, owner: owner).disabled(owner.busy)
+    }.modifier(GalleryFeedback(owner: owner))
+  }
+}
+
 struct GalleryLink<Label: View>: View {
   let photos: [GalleryPicture], index: Int, label: Label
   @Environment(\.presentGalleryRail) private var rail
-  @AppStorage("images.sidePreview") private var side = false
-  @AppStorage("images.longMenu") private var menu = false
-  @StateObject private var owner = GalleryOwner()
-  @State private var sheet = false
-  @State private var viewer = false
-  @Namespace private var zoom
+  @Environment(\.galleryHost) private var host
+  @Environment(\.socialDisplay) private var envSocialDisplay
+  @State private var sourceID = UUID()
+  @State private var fallbackViewer = false
+  @State private var fallbackSheet = false
+  @Namespace private var fallbackZoom
   init(_ photos: [GalleryPicture], index: Int, @ViewBuilder label: () -> Label) {
     self.photos = photos
     self.index = index
     self.label = label()
   }
   @ViewBuilder var body: some View {
+    let social = envSocialDisplay ?? .stored
+    let side = social.sidePreview
+    let menu = social.longMenu
     let content = Group {
       if side, let rail {
         Button {
@@ -108,37 +190,47 @@ struct GalleryLink<Label: View>: View {
         } label: {
           label
         }
-      } else {
+      } else if let host {
         Button {
           TouchFeedback.light()
-          viewer = true
+          host.presentViewer(GalleryViewerPayload(photos: photos, index: index, sourceID: sourceID))
         } label: {
           label.contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .galleryZoomSource(index, in: zoom)
-        .fullScreenCover(isPresented: $viewer) {
-          GalleryViewer(photos, index: index) { viewer = false }
-            .galleryZoomTransition(index, in: zoom)
+        .galleryZoomSource(sourceID, in: host.zoom)
+      } else {
+        Button {
+          TouchFeedback.light()
+          fallbackViewer = true
+        } label: {
+          label.contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .galleryZoomSource(index, in: fallbackZoom)
+        .fullScreenCover(isPresented: $fallbackViewer) {
+          GalleryViewer(photos, index: index) { fallbackViewer = false }
+            .galleryZoomTransition(index, in: fallbackZoom)
+        }
+        .piliSheet(isPresented: $fallbackSheet) {
+          PiliNavigationStack {
+            NativeGallery(photos, index: index).toolbar { Button("关闭") { fallbackSheet = false } }
+          }.presentationDetents([.medium, .large])
         }
       }
     }
-    Group {
-      if menu && photos.indices.contains(index) {
-        content.contextMenu {
-          Button("查看图片") {
-            if side, let rail { rail(.init(photos: photos, index: index)) } else { sheet = true }
-          }
-          Button("复制图片地址") { UIPasteboard.general.url = photos[index].url }
-          GalleryActions(photos: photos, index: index, owner: owner).disabled(owner.busy)
-        }.modifier(GalleryFeedback(owner: owner))
-      } else {
-        content
-      }
-    }.piliSheet(isPresented: $sheet) {
-      PiliNavigationStack {
-        NativeGallery(photos, index: index).toolbar { Button("关闭") { sheet = false } }
-      }.presentationDetents([.medium, .large])
+    if menu && photos.indices.contains(index) {
+      content.modifier(GalleryContextMenuModifier(photos: photos, index: index) {
+        if side, let rail {
+          rail(.init(photos: photos, index: index))
+        } else if let host {
+          host.presentSheet(GallerySheetPayload(photos: photos, index: index))
+        } else {
+          fallbackSheet = true
+        }
+      })
+    } else {
+      content
     }
   }
 }
@@ -146,13 +238,20 @@ struct GalleryThumb: View {
   let photo: GalleryPicture
   /// Fill (and crop) the proposed frame instead of letterboxing, for grid cells.
   var fill = false
-  @AppStorage("images.quality") private var q = 10
-  @AppStorage("images.live") private var live = true
+  @Environment(\.imageDisplay) private var imageDisplay
+  @Environment(\.socialDisplay) private var envSocialDisplay
   var body: some View {
+    let q = (imageDisplay ?? .stored).quality
+    let live = (envSocialDisplay ?? .stored).livePhotos
     RemoteArtwork(url: photo.display(quality: q)) { img in
       if fill { img.resizable().scaledToFill() } else { img.resizable().scaledToFit() }
     } placeholder: {
-      if fill { Color.clear } else { ProgressView() }
+      if fill {
+        Color.clear
+      } else {
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+          .fill(Color(uiColor: .quaternarySystemFill))
+      }
     }
     .overlay(alignment: .bottomLeading) {
       if live && photo.motion != nil {
@@ -258,11 +357,11 @@ struct GalleryViewer: View {
 
 extension View {
   /// The thumbnail a viewer zooms out of and back into (iOS 18+).
-  @ViewBuilder func galleryZoomSource(_ id: Int, in space: Namespace.ID) -> some View {
+  @ViewBuilder func galleryZoomSource<ID: Hashable>(_ id: ID, in space: Namespace.ID) -> some View {
     if #available(iOS 18, *) { matchedTransitionSource(id: id, in: space) } else { self }
   }
   /// The viewer side of that zoom; before iOS 18 the cover slides up as usual.
-  @ViewBuilder func galleryZoomTransition(_ id: Int, in space: Namespace.ID) -> some View {
+  @ViewBuilder func galleryZoomTransition<ID: Hashable>(_ id: ID, in space: Namespace.ID) -> some View {
     if #available(iOS 18, *) { navigationTransition(.zoom(sourceID: id, in: space)) } else { self }
   }
 }

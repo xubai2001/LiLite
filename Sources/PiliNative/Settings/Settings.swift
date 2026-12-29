@@ -262,35 +262,47 @@ struct SettingsView: View {
             .piliCompactRowInsets()
         }
 
-        Section("常用设置") {
-          NavigationLink { DeferredPage { AgentSettingsView() } } label: {
-            SettingsRowLabel(title: "AI Agent 助手", symbol: "sparkles", color: .indigo)
-          }.piliCompactRowInsets()
-
+        Section {
           NavigationLink { DeferredPage { AppearanceSettingsPage() } } label: {
-            SettingsRowLabel(title: "外观与界面", symbol: "paintpalette.fill", color: .pink)
+            SettingsRowLabel(title: "外观", symbol: "paintpalette.fill", color: .pink)
           }.piliCompactRowInsets()
 
-          NavigationLink { DeferredPage { PlaybackSettingsPage() } } label: {
-            SettingsRowLabel(title: "播放与音画", symbol: "play.rectangle.fill", color: .blue)
+          NavigationLink { DeferredPage { NavigationGestureSettingsPage() } } label: {
+            SettingsRowLabel(title: "导航与手势", symbol: "hand.draw.fill", color: .blue)
           }.piliCompactRowInsets()
 
-          NavigationLink { DeferredPage { DanmakuSettingsPage() } } label: {
-            SettingsRowLabel(title: "弹幕设置", symbol: "text.bubble.fill", color: .teal)
-          }.piliCompactRowInsets()
-        }
-
-        Section("内容与偏好") {
-          NavigationLink { DeferredPage { ContentSettingsPage() } } label: {
-            SettingsRowLabel(title: "内容与浏览", symbol: "line.3.horizontal.decrease.circle.fill", color: .orange)
-          }.piliCompactRowInsets()
-
-          NavigationLink { DeferredPage { SearchAndNoticeSettingsPage() } } label: {
-            SettingsRowLabel(title: "搜索与提醒", symbol: "bell.badge.fill", color: .red)
+          NavigationLink { DeferredPage { NotificationSettingsPage() } } label: {
+            SettingsRowLabel(title: "通知", symbol: "bell.badge.fill", color: .red)
           }.piliCompactRowInsets()
         }
 
         Section {
+          NavigationLink { DeferredPage { PlaybackSettingsPage() } } label: {
+            SettingsRowLabel(title: "播放", symbol: "play.rectangle.fill", color: .blue)
+          }.piliCompactRowInsets()
+
+          NavigationLink { DeferredPage { DanmakuSubtitleSettingsPage() } } label: {
+            SettingsRowLabel(title: "弹幕与字幕", symbol: "text.bubble.fill", color: .teal)
+          }.piliCompactRowInsets()
+
+          NavigationLink { DeferredPage { HomeRecommendationSettingsPage() } } label: {
+            SettingsRowLabel(title: "首页与推荐", symbol: "sparkles.rectangle.stack.fill", color: .orange)
+          }.piliCompactRowInsets()
+
+          NavigationLink { DeferredPage { SearchSettingsPage() } } label: {
+            SettingsRowLabel(title: "搜索", symbol: "magnifyingglass", color: .blue)
+          }.piliCompactRowInsets()
+
+          NavigationLink { DeferredPage { ContentSettingsPage() } } label: {
+            SettingsRowLabel(title: "内容与评论", symbol: "bubble.left.and.bubble.right.fill", color: .green)
+          }.piliCompactRowInsets()
+        }
+
+        Section {
+          NavigationLink { DeferredPage { AgentSettingsView() } } label: {
+            SettingsRowLabel(title: "AI Agent 助手", symbol: "sparkles", color: .indigo)
+          }.piliCompactRowInsets()
+
           NavigationLink { DeferredPage { AccountPrivacySettingsPage() } } label: {
             SettingsRowLabel(title: "账号与隐私", symbol: "person.badge.shield.checkmark.fill", color: .blue)
           }.piliCompactRowInsets()
@@ -306,8 +318,6 @@ struct SettingsView: View {
           NavigationLink { DeferredPage { AboutSettingsPage() } } label: {
             SettingsRowLabel(title: "关于", symbol: "info.circle.fill", color: .gray)
           }.piliCompactRowInsets()
-        } header: {
-          Text("账号与系统")
         } footer: {
           Text("轻哩 LiLite").frame(maxWidth: .infinity).padding(.vertical, 6)
         }

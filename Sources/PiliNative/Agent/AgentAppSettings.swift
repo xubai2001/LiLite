@@ -507,9 +507,14 @@ struct AgentSettingsChangeReceipt: Sendable {
       onWrite: { HighRefreshRate.shared.set($0) }
     ))
     r.append(enumIntSetting(key: PageMotion.key, title: "页面过渡动画", category: cat, defaultValue: PageMotion.native.rawValue, options: motionOptions, keywords: "动画 转场 过渡 motion"))
+    r.append(boolSetting(key: "layout.cardZoomEnabled", title: "卡片一镜到底展开动效", category: cat, defaultValue: true, keywords: "一镜到底 卡片 展开 转场 zoom"))
     r.append(enumIntSetting(key: CardZoomStyle.key, title: "视频卡片一镜到底缩放方式", category: cat, defaultValue: CardZoomStyle.system.rawValue, options: zoomOptions, keywords: "一镜到底 缩放 动效 封面 返回 zoom"))
     r.append(doubleSetting(key: "layout.interfaceScale", title: "界面缩放比例", category: cat, defaultValue: 1.0, range: 0.5...2.0, unit: "×", keywords: "缩放 大小 scale"))
     r.append(boolSetting(key: "ui.haptics", title: "触感反馈（震动）", category: cat, defaultValue: false, keywords: "震动 触感 haptic"))
+    r.append(boolSetting(key: "ui.tabHaptics", title: "切换导航栏时震动", category: cat, defaultValue: false, keywords: "底栏 导航栏 震动 触感 tab haptic"))
+    r.append(boolSetting(key: "ui.topBarGradientBlur", title: "顶栏渐变模糊", category: cat, defaultValue: false, keywords: "顶栏 渐变 模糊 毛玻璃 header blur"))
+    r.append(boolSetting(key: "agent.showInProfile", title: "在「我的」显示 Agent 模式", category: cat, defaultValue: true, keywords: "我的 agent 入口 显示"))
+    r.append(boolSetting(key: "agent.longPressTabBar", title: "长按底栏打开 Agent", category: cat, defaultValue: false, keywords: "长按 底栏 打开 agent 快捷"))
     r.append(boolSetting(key: "layout.horizontal", title: "使用横屏布局", category: cat, defaultValue: false, keywords: "横屏 平板 布局"))
     r.append(boolSetting(key: "layout.verticalMedia", title: "扩大竖屏视频画面", category: cat, defaultValue: false, keywords: "竖屏 扩大 画面"))
     return r
@@ -645,7 +650,27 @@ struct AgentSettingsChangeReceipt: Sendable {
     let cat = "空降助手"
     var r: [Descriptor] = []
     r.append(boolSetting(key: "sponsor.enabled", title: "启用空降助手（自动跳过广告/赞助）", category: cat, defaultValue: false, keywords: "空降 跳过 广告 恰饭 sponsorblock"))
-    r.append(boolSetting(key: "sponsor.auto", title: "自动跳过赞助片段", category: cat, defaultValue: true, keywords: "自动跳过 广告 赞助"))
+    r.append(boolSetting(key: SponsorNodeMonitor.autoFailoverKey, title: "空降节点失败自动跳过并切换", category: cat, defaultValue: true, keywords: "空降 节点 多地址 故障转移 自动切换 failover"))
+    r.append(Descriptor(
+      key: "sponsor.auto", title: "自动跳过赞助片段", category: cat, storageKey: SponsorRules.key,
+      kindHint: "bool (true=自动跳过, false=手动跳过)", keywords: "自动跳过 广告 赞助",
+      read: { SponsorRules.current().padded().modes[0] <= 1 ? "开启" : "关闭" },
+      write: { val in
+        let b = try self.parseBool(val)
+        var rules = SponsorRules.current().padded()
+        rules.modes[0] = b ? 0 : 2
+        try rules.save()
+        UserDefaults.standard.set(b, forKey: "sponsor.auto")
+        return b ? "开启" : "关闭"
+      },
+      reset: {
+        var rules = SponsorRules.current().padded()
+        rules.modes[0] = 1
+        try? rules.save()
+        UserDefaults.standard.removeObject(forKey: "sponsor.auto")
+        return "跳过一次"
+      }
+    ))
     r.append(Descriptor(
       key: "sponsor.toast", title: "空降跳过时显示提示", category: cat, storageKey: SponsorRules.key,
       kindHint: "bool (true=显示, false=隐藏)", keywords: "空降 提示 toast",
@@ -801,13 +826,36 @@ struct AgentSettingsChangeReceipt: Sendable {
     }
 
     var r: [Descriptor] = []
+    r.append(boolSetting(key: HomeCardStyle.singleColumnKey, title: "首页单列模式", category: cat, defaultValue: false, keywords: "单列 首页 卡片 排版"))
+    r.append(boolSetting(key: HomeCardStyle.borderlessKey, title: "无边框视频卡片", category: cat, defaultValue: false, keywords: "无边框 卡片 首页 极简"))
+    r.append(enumStringSetting(key: HomeCardStyle.coverAspectKey, title: "首页卡片封面比例", category: cat, defaultValue: "4:3", options: [("4:3", "4:3"), ("16:10", "16:10"), ("16:9", "16:9")], keywords: "封面 比例 4:3 16:9 16:10 裁切"))
+    r.append(boolSetting(key: HomeCardStyle.showDateKey, title: "卡片显示发布日期", category: cat, defaultValue: false, keywords: "发布日期 时间 卡片 首页"))
     r.append(boolSetting(key: "feed.mobile", title: "首页使用移动端推荐流", category: cat, defaultValue: true, keywords: "推荐 首页 app端 web端"))
-    r.append(boolSetting(key: "feed.keepPrevious", title: "下拉刷新保留上次推荐内容", category: cat, defaultValue: true, keywords: "推荐 刷新 保留"))
+    r.append(boolSetting(key: "feed.keepPrevious", title: "下拉刷新保留上次推荐内容", category: cat, defaultValue: true, keywords: "推荐 刷新 保留 换一批"))
     r.append(boolSetting(key: "feed.featuredFirst", title: "首页首个推荐使用大卡片", category: cat, defaultValue: false, keywords: "大卡片 首页 布局"))
     r.append(boolSetting(key: "feed.hotEntrances", title: "热门页显示榜单快捷入口", category: cat, defaultValue: false, keywords: "热门 每周必看 排行榜"))
     r.append(recInt(key: "rec.minimumSeconds", title: "推荐视频最短时长过滤", range: 0...36000, unit: "秒", keywords: "过滤 短视频 时长 推荐", get: \.minimumSeconds, set: { $0.minimumSeconds = $1 }))
+    r.append(recInt(key: "rec.maxAgeDays", title: "推荐视频最大发布天数（0=不限）", range: 0...3650, unit: "天", keywords: "发布时间 过滤 旧视频 推荐 天数", get: \.maxAgeDays, set: { $0.maxAgeDays = $1 }))
     r.append(recInt(key: "rec.minimumViews", title: "推荐视频最低播放量过滤", range: 0...100_000_000, unit: "次", keywords: "过滤 播放量 低播放 推荐", get: \.minimumViews, set: { $0.minimumViews = $1 }))
     r.append(recInt(key: "rec.minimumLikePercent", title: "推荐视频最低点赞率过滤", range: 0...100, unit: "%", keywords: "过滤 点赞率 推荐", get: \.minimumLikePercent, set: { $0.minimumLikePercent = $1 }))
+    r.append(Descriptor(
+      key: "rec.hidePortrait", title: "首页推荐不显示竖屏视频", category: cat, storageKey: RecommendationRules.key,
+      kindHint: "bool", keywords: "竖屏 短视频 过滤 推荐 屏蔽",
+      read: { RecommendationRules.current().hidePortrait ? "开启" : "关闭" },
+      write: { val in
+        let b = try self.parseBool(val)
+        var rules = RecommendationRules.current()
+        rules.hidePortrait = b
+        try rules.save()
+        return b ? "开启" : "关闭"
+      },
+      reset: {
+        var rules = RecommendationRules.current()
+        rules.hidePortrait = false
+        try? rules.save()
+        return "关闭"
+      }
+    ))
     r.append(Descriptor(
       key: "rec.titlePattern", title: "屏蔽推荐标题关键词/正则", category: cat, storageKey: RecommendationRules.key,
       kindHint: "string (正则表达式，如 营销号|标题党)", keywords: "推荐 屏蔽 标题 关键词 正则",

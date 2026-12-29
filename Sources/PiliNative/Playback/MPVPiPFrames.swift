@@ -21,7 +21,9 @@ final class MPVPiPFrames: @unchecked Sendable {
     self.timebase = timebase
   }
   func next(force: Bool) -> CVPixelBuffer? {
-    guard enabled, force || active || ProcessInfo.processInfo.systemUptime - lastFrame >= 0.25 else { return nil }
+    // Only feed continuously while PiP is actually active; in foreground standby, seed once
+    // (or when explicitly forced on resign-active / size change) to avoid 4Hz GL flushes.
+    guard enabled, force || active || !hasFrame else { return nil }
     let size = MPVPiPPolicy.bufferSize(source: sourceSize, render: renderSize)
     guard size.width > 0, size.height > 0 else { return nil }
     if pool == nil || size != poolSize {

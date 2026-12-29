@@ -116,16 +116,38 @@ extension TimelineSource {
     }
   }
 }
-private actor ShotImages {
+private final class ShotImages: @unchecked Sendable {
   static let shared = ShotImages()
   private let cache = NSCache<NSURL, CGImage>()
-  private init() { cache.totalCostLimit = 48 * 1024 * 1024 }
-  func sheet(_ raw: String, ref: String) async -> CGImage? {
+  private let tileCache = NSCache<NSString, CGImage>()
+  private init() {
+    cache.totalCostLimit = 48 * 1024 * 1024
+    tileCache.countLimit = 96
+  }
+  private func validatedURL(_ raw: String) -> URL? {
     guard let u = httpsURL(raw), let host = u.host?.lowercased(),
       ["hdslb.com", "biliimg.com", "bilivideo.com"].contains(where: {
         host == $0 || host.hasSuffix("." + $0)
       })
     else { return nil }
+    return u
+  }
+  func cachedSheet(_ raw: String) -> CGImage? {
+    guard let u = validatedURL(raw) else { return nil }
+    return cache.object(forKey: u as NSURL)
+  }
+  func croppedTile(sheet: CGImage, key raw: String, x: Int, y: Int, width: Int, height: Int) -> CGImage? {
+    guard x >= 0, y >= 0, width > 0, height > 0, x + width <= sheet.width, y + height <= sheet.height else {
+      return nil
+    }
+    let tileKey = "\(raw)|\(x)|\(y)|\(width)|\(height)" as NSString
+    if let hit = tileCache.object(forKey: tileKey) { return hit }
+    guard let cut = sheet.cropping(to: CGRect(x: x, y: y, width: width, height: height)) else { return nil }
+    tileCache.setObject(cut, forKey: tileKey)
+    return cut
+  }
+  func sheet(_ raw: String, ref: String) async -> CGImage? {
+    guard let u = validatedURL(raw) else { return nil }
     if let hit = cache.object(forKey: u as NSURL) { return hit }
     guard let b = try? await TimelineHTTP.shared.fetch(u, ref: ref, limit: 8 * 1024 * 1024),
       !Task.isCancelled,
@@ -150,14 +172,25 @@ struct ShotPreview: View {
   var framed = false
   @State private var sheet: CGImage?
   @State private var loaded: String?
+  @State private var lastCut: CGImage?
   var body: some View {
     let tile = state.shots?.tile(seconds)
+    let activeSheet: CGImage? = {
+      guard let t = tile else { return nil }
+      if loaded == t.image, let sheet { return sheet }
+      return ShotImages.shared.cachedSheet(t.image)
+    }()
+    let cut: CGImage? = {
+      if let t = tile, let activeSheet {
+        return ShotImages.shared.croppedTile(
+          sheet: activeSheet, key: t.image, x: t.x, y: t.y, width: t.width, height: t.height)
+      }
+      return lastCut
+    }()
+    let tileKey = tile.map { "\($0.image)|\($0.x)|\($0.y)|\($0.width)|\($0.height)" }
     ZStack {
       Color.clear.frame(width: 0, height: 0)
-      if let t = tile, loaded == t.image, let sheet, t.x + t.width <= sheet.width,
-        t.y + t.height <= sheet.height,
-        let cut = sheet.cropping(to: CGRect(x: t.x, y: t.y, width: t.width, height: t.height))
-      {
+      if let cut {
         Image(decorative: cut, scale: 1).resizable().aspectRatio(contentMode: .fit).frame(
           maxWidth: limit.width, maxHeight: limit.height
         ).clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
@@ -167,12 +200,26 @@ struct ShotPreview: View {
           }
         }
       }
-    }.task(id: state.source) { state.requestShots() }.task(id: tile?.image) {
-      loaded = nil
+    }
+    .onChange(of: tileKey) { _, _ in
+      if let cut { lastCut = cut }
+    }
+    .task(id: state.source) {
+      lastCut = nil
       sheet = nil
+      loaded = nil
+      state.requestShots()
+    }
+    .task(id: tile?.image) {
       guard let tile, let source = state.source else { return }
+      if let hit = ShotImages.shared.cachedSheet(tile.image) {
+        sheet = hit
+        loaded = tile.image
+        return
+      }
+      // Keep the previous tile rendered while fetching the next sprite sheet (zero blank flash).
       let image = await ShotImages.shared.sheet(tile.image, ref: source.reference)
-      if !Task.isCancelled {
+      if !Task.isCancelled, let image {
         sheet = image
         loaded = tile.image
       }

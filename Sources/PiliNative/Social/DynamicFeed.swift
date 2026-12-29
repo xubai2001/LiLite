@@ -47,7 +47,8 @@ private struct AccountDynamicFeed: View {
   @State private var unfolded: [String: Set<String>] = [:]
   @AppStorage("social.dynamicRegex") private var regex = ""
   @AppStorage("social.hideGoods") private var goods = false
-  @StateObject private var directory = FeedDirectoryState()
+  /// Non-observed in `AccountDynamicFeed` so UP-rail refreshes only re-render `FeedPeoplePanel`.
+  @State private var directory = FeedDirectoryState()
   @AppStorage(FeedPanelPosition.key) private var positionValue: Int?
   @AppStorage("social.allFollowed") private var allFollowed = false
   @State private var expandedLive = UserDefaults.standard.bool(forKey: "social.expandLive")

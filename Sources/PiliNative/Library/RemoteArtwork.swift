@@ -115,15 +115,57 @@ actor ArtworkStore {
     return Connection(session: URLSession(configuration: config, delegate: transfer, delegateQueue: nil),
       transfer: transfer)
   }
+  private final class DirtyFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var dirty = true
+    init() {
+      NotificationCenter.default.addObserver(
+        forName: UserDefaults.didChangeNotification, object: nil, queue: nil
+      ) { [weak self] _ in
+        self?.markDirty()
+      }
+    }
+    func markDirty() {
+      lock.lock(); dirty = true; lock.unlock()
+    }
+    func consume() -> Bool {
+      lock.lock()
+      let value = dirty
+      dirty = false
+      lock.unlock()
+      return value
+    }
+  }
+  private static let prefsDirty = DirtyFlag()
+  private static let buckets = [96, 192, 384, 768, 1536, 2048]
   static func cachedImage(_ url: URL?, pixels: Int, maximum: Int = 16 * ArtworkStore.mib) -> UIImage? {
     // Only admitted public responses are inserted; disabling the cache empties it.
     guard let url else { return nil }
     let requested = min(2048, max(96, pixels))
     let exact = Key(url: url, pixels: requested, maximum: maximum)
     if let hit = memory.decoded.object(forKey: exact.cacheKey) { return hit.image }
-    for size in [96, 192, 384, 768, 1536, 2048] where size > requested {
+    for size in buckets where size > requested {
       let key = Key(url: url, pixels: size, maximum: maximum)
       if let hit = memory.decoded.object(forKey: key.cacheKey) { return hit.image }
+    }
+    return nil
+  }
+  /// Returns an exact/larger RAM image when available (`sufficient == true`), or falls back to
+  /// the largest already-decoded smaller bucket (`sufficient == false`) so cover transitions
+  /// and bucket upgrades never flash a black/empty placeholder.
+  static func bestCachedImage(_ url: URL?, pixels: Int, maximum: Int = 16 * ArtworkStore.mib)
+    -> (image: UIImage, sufficient: Bool)?
+  {
+    guard let url else { return nil }
+    if let hit = cachedImage(url, pixels: pixels, maximum: maximum) {
+      return (hit, true)
+    }
+    let requested = min(2048, max(96, pixels))
+    for size in buckets.reversed() where size < requested {
+      let key = Key(url: url, pixels: size, maximum: maximum)
+      if let hit = memory.decoded.object(forKey: key.cacheKey) {
+        return (hit.image, false)
+      }
     }
     return nil
   }
@@ -133,7 +175,8 @@ actor ArtworkStore {
     Self.memory.decoded.totalCostLimit = min(160 * Self.mib, limit)
     Self.memory.decoded.countLimit = 400
   }
-  private func syncLimit() {
+  private func syncLimit(force: Bool = false) {
+    guard force || Self.prefsDirty.consume() else { return }
     let setting = APIProxy.current()
     if setting != activeProxy {
       cachedSession.session.finishTasksAndInvalidate()
@@ -151,7 +194,7 @@ actor ArtworkStore {
     if bytes == 0 { clear() }
   }
   func usage() -> (disk: Int, memory: Int) {
-    syncLimit()
+    syncLimit(force: true)
     cachedImages = cachedImages.filter { $0.value.value != nil }
     let pixels = cachedImages.values.reduce(0) { $0 + ($1.value?.cost ?? 0) }
     return (cache.currentDiskUsage, cache.currentMemoryUsage + pixels)
@@ -255,14 +298,17 @@ actor ArtworkStore {
   }
 }
 
-/// Decodes artwork ahead of the rows that will show it, one picture at a time at low priority,
-/// so a row scrolling in draws its picture in its first frame instead of a placeholder that
-/// fades (and renders again) once the image arrives.
+/// Decodes artwork ahead of incoming rows with bounded concurrency so scrolling cells draw
+/// immediately on their first frame without placeholder pop-in.
 actor ArtworkPrefetch {
   static let shared = ArtworkPrefetch()
-  private var queue: [(url: URL, pixels: Int)] = []
+  private struct Item {
+    let key: String, url: URL, pixels: Int
+  }
+  private var queue: [Item] = []
   private var requested = Set<String>()
-  private var running = false
+  private var activeWorkers = 0
+  private let maxWorkers = 4
   func prefetch(_ pictures: [String], pixels: Int, quality: Int) async {
     for picture in pictures {
       let key = "\(pixels)|\(quality)|\(picture)"
@@ -270,17 +316,31 @@ actor ArtworkPrefetch {
       let url = GalleryPicture(cover).display(quality: quality)
       guard ArtworkStore.cachedImage(url, pixels: pixels) == nil else { continue }
       requested.insert(key)
-      queue.append((url, pixels))
+      queue.append(Item(key: key, url: url, pixels: pixels))
     }
     if requested.count > 800 { requested.removeAll() }
-    // Only the newest requests matter: rows far behind the screen were scrolled past already.
-    if queue.count > 16 { queue.removeFirst(queue.count - 16) }
-    guard !running, !queue.isEmpty else { return }
-    running = true
-    defer { running = false }
-    while !queue.isEmpty {
-      let next = queue.removeFirst()
-      _ = try? await ArtworkStore.shared.image(next.url, pixels: next.pixels)
+    // Only the newest requests matter; release dropped keys from `requested` so scrolling back
+    // can still prefetch them cleanly instead of poisoning those URLs.
+    if queue.count > 24 {
+      let dropCount = queue.count - 24
+      for item in queue.prefix(dropCount) { requested.remove(item.key) }
+      queue.removeFirst(dropCount)
+    }
+    while activeWorkers < maxWorkers && !queue.isEmpty {
+      activeWorkers += 1
+      Task.detached(priority: .utility) { await self.drain() }
+    }
+  }
+  private func nextItem() -> Item? {
+    guard !queue.isEmpty else {
+      activeWorkers = max(0, activeWorkers - 1)
+      return nil
+    }
+    return queue.removeFirst()
+  }
+  private func drain() async {
+    while let item = nextItem() {
+      _ = try? await ArtworkStore.shared.image(item.url, pixels: item.pixels)
     }
   }
 }
@@ -292,7 +352,7 @@ actor ArtworkPrefetch {
   var task: Task<Void, Never>?
   var running: (url: URL, pixels: Int)?
   /// A cached image the body draws without a state change, kept here so a cache eviction
-  /// cannot blank it on a later render.
+  /// or resolution upgrade cannot blank it on a later render.
   private var kept: (url: URL, image: UIImage)?
   func held(_ url: URL?) -> UIImage? { kept.flatMap { $0.url == url ? $0.image : nil } }
   func hold(_ image: UIImage, for url: URL) { kept = (url, image) }
@@ -348,8 +408,8 @@ struct RemoteArtwork<Content: View>: View {
   }
   var body: some View {
     let current = delivered == url ? phase : .empty
-    let cached = current.image == nil
-      ? (load.held(url) ?? ArtworkStore.cachedImage(url, pixels: load.pixels ?? 384)) : nil
+    let cached: UIImage? = current.image == nil
+      ? (load.held(url) ?? ArtworkStore.bestCachedImage(url, pixels: load.pixels ?? 384)?.image) : nil
     ArtworkProposedProbeLayout {
       content(cached.map { .success(Image(uiImage: $0)) } ?? current)
       Color.clear
@@ -374,30 +434,43 @@ struct RemoteArtwork<Content: View>: View {
     guard let url else { load.cancel(); return }
     if let running = load.running, running.url != url { load.cancel() }
     if delivered == url, phase.image != nil, deliveredPixels >= pixels { return }
-    if let warm = ArtworkStore.cachedImage(url, pixels: pixels) {
-      // What the body drew before the size was known: the held image or the cache's pick.
+    if let best = ArtworkStore.bestCachedImage(url, pixels: pixels) {
       let drawn = delivered == url && phase.image != nil
-        ? nil : (load.held(url) ?? ArtworkStore.cachedImage(url, pixels: 384))
-      load.hold(warm, for: url)
-      // The body already draws this very image: holding it is enough, no second render.
-      if drawn !== warm {
-        phase = .success(Image(uiImage: warm)); delivered = url; deliveredPixels = pixels
+        ? nil : (load.held(url) ?? ArtworkStore.bestCachedImage(url, pixels: 384)?.image)
+      load.hold(best.image, for: url)
+      if best.sufficient {
+        if drawn !== best.image {
+          phase = .success(Image(uiImage: best.image)); delivered = url; deliveredPixels = pixels
+        }
+        return
       }
-      return
+      // Show the smaller cached bucket immediately while upgrading silently in the background.
+      if drawn !== best.image && !(delivered == url && phase.image != nil) {
+        phase = .success(Image(uiImage: best.image)); delivered = url; deliveredPixels = 0
+      }
     }
     if let running = load.running, running.url == url, running.pixels >= pixels { return }
+    let hadImage = (delivered == url && phase.image != nil) || load.held(url) != nil
+    let startedAt = ProcessInfo.processInfo.systemUptime
     load.task?.cancel()
     load.running = (url, pixels)
     load.task = Task { @MainActor in
       do {
         let result = try await ArtworkStore.shared.image(url, pixels: pixels)
         guard !Task.isCancelled else { return }
-        // Fade freshly decoded artwork in instead of letting it pop over the placeholder.
-        withAnimation(.easeOut(duration: 0.18)) {
+        load.hold(result, for: url)
+        let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
+        // Only animate cold network loads from an empty placeholder; skip fade on fast disk hits
+        // and seamless resolution upgrades so scrolling and video opens never flicker.
+        if !hadImage && elapsed > 0.035 {
+          withAnimation(.easeOut(duration: 0.16)) {
+            phase = .success(Image(uiImage: result)); delivered = url; deliveredPixels = pixels
+          }
+        } else {
           phase = .success(Image(uiImage: result)); delivered = url; deliveredPixels = pixels
         }
       } catch {
-        if !Task.isCancelled, !(delivered == url && phase.image != nil) {
+        if !Task.isCancelled, !(delivered == url && phase.image != nil) && load.held(url) == nil {
           phase = .failure(error); delivered = url
         }
       }

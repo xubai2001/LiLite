@@ -186,6 +186,9 @@ struct AgentChatView: View {
 
   // MARK: - Message Feed
 
+  @State private var userScrolledAway = false
+  @State private var lastAutoScroll: TimeInterval = 0
+
   private var messageList: some View {
     ScrollViewReader { proxy in
       ScrollView {
@@ -193,10 +196,13 @@ struct AgentChatView: View {
           if runner.conversation.visibleMessages.isEmpty {
             emptyStateView
           } else {
-            ForEach(runner.conversation.visibleMessages) { message in
+            let visible = runner.conversation.visibleMessages
+            let lastID = visible.last?.id
+            ForEach(visible) { message in
               AgentMessageBubble(
                 message: message,
-                isStreaming: runner.isRunning && message.id == runner.conversation.visibleMessages.last?.id,
+                isStreaming: runner.isRunning && message.id == lastID,
+                streamBuffer: runner.streamBuffer,
                 inVideoContext: videoContext != nil,
                 onSeek: { seconds in
                   TouchFeedback.light()
@@ -237,20 +243,29 @@ struct AgentChatView: View {
             .id("agent.status.tail")
           }
           Color.clear.frame(height: 6).id("agent.bottom")
+            .onAppear { userScrolledAway = false }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
       }
       .scrollDismissesKeyboard(.interactively)
+      .simultaneousGesture(
+        DragGesture(minimumDistance: 12).onChanged { drag in
+          if drag.translation.height > 12 { userScrolledAway = true }
+        }
+      )
       .onChange(of: runner.conversation.messages.count) { _, _ in
+        userScrolledAway = false
         withAnimation(.easeOut(duration: 0.2)) {
           proxy.scrollTo("agent.bottom", anchor: .bottom)
         }
       }
-      .onChange(of: runner.conversation.messages.last?.text.count) { _, _ in
-        if runner.isRunning {
-          proxy.scrollTo("agent.bottom", anchor: .bottom)
-        }
+      .onReceive(runner.streamBuffer.$text) { text in
+        guard runner.isRunning, !userScrolledAway, !text.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastAutoScroll >= 0.12 else { return }
+        lastAutoScroll = now
+        proxy.scrollTo("agent.bottom", anchor: .bottom)
       }
     }
   }
@@ -502,6 +517,7 @@ struct AgentChatView: View {
 private struct AgentMessageBubble: View {
   let message: AgentMessage
   let isStreaming: Bool
+  let streamBuffer: AgentStreamBuffer
   let inVideoContext: Bool
   let onSeek: (Double) -> Void
   let onOpenVideo: (AgentVideoCard) -> Void
@@ -572,24 +588,32 @@ private struct AgentMessageBubble: View {
       if !message.toolSteps.isEmpty {
         toolTraceSection
       }
-      if let reasoning = message.reasoning, !reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        reasoningSection(reasoning)
-      }
-      if !message.text.isEmpty {
-        VStack(alignment: .leading, spacing: 8) {
-          (isStreaming ? Text(verbatim: message.text) : markdownText(message.text))
-            .font(.subheadline)
-            .foregroundStyle(.primary)
-            .textSelection(.enabled)
-            .environment(\.openURL, OpenURLAction { url in
-              if let parsed = SharedLink.parse(url.absoluteString) {
-                onOpenLink(parsed)
-                return .handled
-              }
-              return .systemAction
-            })
+      if isStreaming {
+        AgentStreamingAssistantContent(
+          messageID: message.id,
+          fallbackText: message.text,
+          fallbackReasoning: message.reasoning ?? "",
+          buffer: streamBuffer,
+          showReasoning: $showReasoning
+        )
+      } else {
+        if let reasoning = message.reasoning, !reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+          reasoningSection(reasoning)
+        }
+        if !message.text.isEmpty {
+          VStack(alignment: .leading, spacing: 8) {
+            markdownText(id: message.id, raw: message.text)
+              .font(.subheadline)
+              .foregroundStyle(.primary)
+              .textSelection(.enabled)
+              .environment(\.openURL, OpenURLAction { url in
+                if let parsed = SharedLink.parse(url.absoluteString) {
+                  onOpenLink(parsed)
+                  return .handled
+                }
+                return .systemAction
+              })
 
-          if !isStreaming {
             HStack(spacing: 12) {
               Button {
                 UIPasteboard.general.string = message.text
@@ -607,10 +631,10 @@ private struct AgentMessageBubble: View {
               }
             }
           }
+          .padding(.horizontal, 13).padding(.vertical, 10)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
-        .padding(.horizontal, 13).padding(.vertical, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
       }
 
       if let error = message.errorMessage {
@@ -1006,14 +1030,84 @@ private struct AgentMessageBubble: View {
     }
   }
 
-  private func markdownText(_ raw: String) -> Text {
+  private final class MarkdownBox: NSObject {
+    let value: AttributedString
+    init(_ value: AttributedString) { self.value = value }
+  }
+  private static let markdownCache: NSCache<NSString, MarkdownBox> = {
+    let c = NSCache<NSString, MarkdownBox>()
+    c.countLimit = 128
+    return c
+  }()
+
+  private func markdownText(id: UUID, raw: String) -> Text {
+    let key = "\(id.uuidString)|\(raw.count)" as NSString
+    if let hit = Self.markdownCache.object(forKey: key) {
+      return Text(hit.value)
+    }
     if let attributed = try? AttributedString(
       markdown: raw,
       options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace))
     {
+      Self.markdownCache.setObject(MarkdownBox(attributed), forKey: key)
       return Text(attributed)
     }
     return Text(raw)
+  }
+}
+
+/// Isolated leaf observer for the single active streaming assistant bubble so earlier messages
+/// in `AgentChatView` do not re-render while tokens arrive.
+private struct AgentStreamingAssistantContent: View {
+  let messageID: UUID
+  let fallbackText: String
+  let fallbackReasoning: String
+  @ObservedObject var buffer: AgentStreamBuffer
+  @Binding var showReasoning: Bool
+
+  private var liveText: String {
+    buffer.messageID == messageID ? buffer.text : fallbackText
+  }
+  private var liveReasoning: String {
+    buffer.messageID == messageID ? buffer.reasoning : fallbackReasoning
+  }
+
+  var body: some View {
+    if !liveReasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      VStack(alignment: .leading, spacing: 6) {
+        Button {
+          withAnimation(.snappy(duration: 0.2)) { showReasoning.toggle() }
+        } label: {
+          HStack(spacing: 6) {
+            Image(systemName: "brain.head.profile").font(.caption).foregroundStyle(.purple)
+            Text("思考过程（\(liveReasoning.count) 字）").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            Spacer()
+            Image(systemName: showReasoning ? "chevron.up" : "chevron.down")
+              .font(.caption2).foregroundStyle(.tertiary)
+          }
+          .padding(.horizontal, 11).padding(.vertical, 7)
+          .background(Color.purple.opacity(0.08), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        }
+        .buttonStyle(.plain)
+
+        if showReasoning {
+          Text(verbatim: liveReasoning)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        }
+      }
+    }
+    if !liveText.isEmpty {
+      Text(verbatim: liveText)
+        .font(.subheadline)
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 13).padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
   }
 }
 

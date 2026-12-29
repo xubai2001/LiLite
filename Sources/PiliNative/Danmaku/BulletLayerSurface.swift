@@ -21,8 +21,11 @@ struct BulletLayerSurface: UIViewRepresentable {
   let player: (any PlaybackEngine)?
   let inspector: BulletInspector?
   let fps: Int
+  var backgroundPaused = false
   func makeUIView(context: Context) -> Surface { Surface() }
-  func updateUIView(_ view: Surface, context: Context) { view.configure(scene, player, inspector, fps) }
+  func updateUIView(_ view: Surface, context: Context) {
+    view.configure(scene, player, inspector, fps, backgroundPaused: backgroundPaused)
+  }
   static func dismantleUIView(_ view: Surface, coordinator: ()) { view.close() }
 
   final class Surface: UIView {
@@ -112,6 +115,7 @@ struct BulletLayerSurface: UIViewRepresentable {
     private var ticket = UUID()
     private var lastSize = CGSize.zero
     private var fps = 0
+    private var backgroundPaused = false
 
     override init(frame: CGRect) {
       super.init(frame: frame)
@@ -122,7 +126,10 @@ struct BulletLayerSurface: UIViewRepresentable {
     }
     required init?(coder: NSCoder) { nil }
 
-    func configure(_ next: BulletScene?, _ source: (any PlaybackEngine)?, _ picker: BulletInspector?, _ frequency: Int) {
+    func configure(
+      _ next: BulletScene?, _ source: (any PlaybackEngine)?, _ picker: BulletInspector?,
+      _ frequency: Int, backgroundPaused pausedInBackground: Bool = false
+    ) {
       if player !== source {
         close()
         player = source
@@ -132,6 +139,8 @@ struct BulletLayerSurface: UIViewRepresentable {
           }
         }
       }
+      let bgChanged = backgroundPaused != pausedInBackground
+      backgroundPaused = pausedInBackground
       let changed = scene?.id != next?.id || fps != frequency
       if changed {
         if let old = scene, let next, fps == frequency, old.rules == next.rules, old.style == next.style,
@@ -156,7 +165,29 @@ struct BulletLayerSurface: UIViewRepresentable {
       }
       bindInspector()
       attachItem()
-      if changed { tick() }
+      if bgChanged {
+        if backgroundPaused {
+          tickTimer?.invalidate()
+          tickTimer = nil
+          setStageSpeed(0)
+        } else {
+          ensureTickTimer()
+          needsResync = true
+          syncStageSpeed()
+          tick()
+        }
+      } else if changed && !backgroundPaused {
+        tick()
+      }
+    }
+
+    private func ensureTickTimer() {
+      guard boundItem != nil, !backgroundPaused, tickTimer == nil else { return }
+      let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+        MainActor.assumeIsolated { self?.tick() }
+      }
+      tickTimer = timer
+      RunLoop.main.add(timer, forMode: .common)
     }
 
     override func didMoveToWindow() {
@@ -167,14 +198,21 @@ struct BulletLayerSurface: UIViewRepresentable {
     override func layoutSubviews() {
       super.layoutSubviews()
       guard lastSize != bounds.size else { return }
+      let previous = lastSize
       lastSize = bounds.size
       CATransaction.begin()
       CATransaction.setDisableActions(true)
       stage?.frame = bounds
+      if !flights.isEmpty, previous.width > 1, previous.height > 1, bounds.width > 1, bounds.height > 1 {
+        // Re-anchor active flights to the updated bounds instead of wiping them away during
+        // aspect-ratio settle or minor layout transitions.
+        for flight in flights { applyAnimation(to: flight) }
+      } else {
+        clearFlights()
+      }
       CATransaction.commit()
-      clearFlights()
       needsResync = true
-      tick()
+      if !backgroundPaused { tick() }
     }
 
     // MARK: - Monotonic Stage Clock
@@ -205,7 +243,7 @@ struct BulletLayerSurface: UIViewRepresentable {
     }
 
     private func syncStageSpeed() {
-      guard let player else {
+      guard !backgroundPaused, let player else {
         setStageSpeed(0)
         return
       }
@@ -258,7 +296,10 @@ struct BulletLayerSurface: UIViewRepresentable {
       failed.removeAll()
 
       stateWatch = player.statePublisher.sink { [weak self] _ in
-        Task { @MainActor in self?.tick() }
+        Task { @MainActor in
+          guard let self, !self.backgroundPaused else { return }
+          self.tick()
+        }
       }
       seekWatch = PictureSession.shared(player).seekChanged.sink { [weak self] _ in
         Task { @MainActor in
@@ -266,7 +307,7 @@ struct BulletLayerSurface: UIViewRepresentable {
           if let player = self.player, PictureSession.shared(player).target(for: player.playbackItem) != nil {
             self.needsResync = true
           }
-          self.tick()
+          if !self.backgroundPaused { self.tick() }
         }
       }
       jumpObserver = NotificationCenter.default.addObserver(
@@ -276,16 +317,12 @@ struct BulletLayerSurface: UIViewRepresentable {
         MainActor.assumeIsolated {
           // Only mark spawner for resync on time jump; never yank or destroy already-gliding bullets.
           self?.needsResync = true
-          self?.tick()
+          if self?.backgroundPaused == false { self?.tick() }
         }
       }
-      let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
-        MainActor.assumeIsolated { self?.tick() }
-      }
-      tickTimer = timer
-      RunLoop.main.add(timer, forMode: .common)
+      ensureTickTimer()
       bindInspector()
-      tick()
+      if !backgroundPaused { tick() }
     }
 
     private func clearFlights() {
@@ -619,28 +656,37 @@ struct BulletLayerSurface: UIViewRepresentable {
           resolvedLane = lane
         }
 
-        let plane = CALayer(), glyph = CALayer()
+        let plane = CALayer()
         plane.anchorPoint = .zero
-        glyph.anchorPoint = .zero
-        glyph.contents = raster.image
-        glyph.contentsScale = raster.scale
-        glyph.bounds = CGRect(origin: .zero, size: raster.size)
+        plane.zPosition = request.zOrder
         if request.isSpecial, let sp = request.bullet.special {
-          plane.zPosition = request.zOrder
+          let glyph = CALayer()
+          glyph.anchorPoint = .zero
+          glyph.contents = raster.image
+          glyph.contentsScale = raster.scale
+          glyph.bounds = CGRect(origin: .zero, size: raster.size)
           glyph.position = CGPoint(x: -raster.inset, y: -raster.inset)
           plane.setAffineTransform(
             CGAffineTransform(rotationAngle: sp.angle * .pi / 180)
               .scaledBy(x: cos(sp.tilt * .pi / 180), y: 1))
-        } else {
+          plane.addSublayer(glyph)
+        } else if request.mine {
+          let glyph = CALayer()
+          glyph.anchorPoint = .zero
+          glyph.contents = raster.image
+          glyph.contentsScale = raster.scale
+          glyph.bounds = CGRect(origin: .zero, size: raster.size)
+          glyph.position.x = 2
           plane.bounds.size = CGSize(width: request.width, height: scene.point * 1.3)
-          plane.zPosition = request.zOrder
-          if request.mine {
-            plane.borderColor = UIColor.green.cgColor
-            plane.borderWidth = max(0.5, scene.style.stroke)
-            glyph.position.x = 2
-          }
+          plane.borderColor = UIColor.green.cgColor
+          plane.borderWidth = max(0.5, scene.style.stroke)
+          plane.addSublayer(glyph)
+        } else {
+          // Single CALayer for regular bullets halves CoreAnimation layer count & compositing work.
+          plane.contents = raster.image
+          plane.contentsScale = raster.scale
+          plane.bounds = CGRect(origin: .zero, size: raster.size)
         }
-        plane.addSublayer(glyph)
         stage.addSublayer(plane)
 
         let flight = Flight(
@@ -687,7 +733,8 @@ struct BulletLayerSurface: UIViewRepresentable {
       alpha.duration = duration
       var animations: [CAAnimation] = [alpha]
 
-      if first.0 != last.0 {
+      let moves = first.0 != last.0
+      if moves {
         if flight.isSpecial, let sp = flight.bullet.special {
           var times = [0.0]
           if sp.delay > 0 && sp.delay < duration { times.append(sp.delay) }
@@ -718,9 +765,15 @@ struct BulletLayerSurface: UIViewRepresentable {
       group.beginTime = max(AVCoreAnimationBeginTimeAtZero, flight.launchStageTime)
       group.isRemovedOnCompletion = false
       group.timingFunction = CAMediaTimingFunction(name: .linear)
-      if fps > 0, let screen = window?.windowScene?.screen {
-        let hz = Float(min(fps, screen.maximumFramesPerSecond))
-        group.preferredFrameRateRange = .init(minimum: min(30, hz), maximum: hz, preferred: hz)
+      if let screen = window?.windowScene?.screen {
+        let maxHz = Float(screen.maximumFramesPerSecond)
+        if fps > 0 {
+          let hz = Float(min(fps, screen.maximumFramesPerSecond))
+          group.preferredFrameRateRange = .init(minimum: min(30, hz), maximum: hz, preferred: hz)
+        } else if moves && maxHz > 60 {
+          // Unlock full ProMotion 80–120Hz cadence for scrolling bullets instead of throttling to video fps.
+          group.preferredFrameRateRange = .init(minimum: min(60, maxHz), maximum: maxHz, preferred: maxHz)
+        }
       }
       layer.add(group, forKey: "bullet")
     }

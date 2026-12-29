@@ -163,7 +163,16 @@ struct PageList<Item: Identifiable, Row: View>: View where Item.ID: Hashable {
             pageEdge(next)
           }
         }.frame(maxWidth: .infinity)
-      }.reportsScrollCollapse()
+      }
+      .reportsScrollCollapse()
+      .piliOnScrollPhaseChange { _, phase, _ in
+        activity.moving = phase == .interacting || phase == .decelerating
+      }
+      .piliOnScrollGeometryChange(for: Bool.self) { g in
+        FeedScrollPaging.reachedEnd(visible: g.visibleRect, contentHeight: g.contentSize.height)
+      } action: { _, end in
+        activity.nearBottom = end
+      }
     }
   }
   @ViewBuilder private var footer: some View {
@@ -219,21 +228,23 @@ struct PageList<Item: Identifiable, Row: View>: View where Item.ID: Hashable {
   /// arrives before the reader reaches the footer (which used to be the only trigger).
   @MainActor private func readAhead(_ item: Item) {
     guard items.count > 6 ? item.id == items[items.count - 6].id : item.id == items.last?.id,
-      channelActive, active, autoPage, dynamicCards || autoMore, next != nil, message == nil, !busy
+      channelActive, active, autoPage, dynamicCards || autoMore, next != nil, message == nil, !busy,
+      !activity.hasHeld
     else { return }
     startLoad(reset: false)
   }
   @MainActor private func startLoad(reset: Bool) {
-    guard reset || !busy else { return }
+    guard reset || (!busy && !activity.hasHeld) else { return }
     manualLoad?.cancel()
     manualLoad = Task { await load(reset: reset) }
   }
   @MainActor private func load(reset: Bool) async {
     guard !Task.isCancelled else { return }
-    if !reset && (busy || next == nil) { return }
+    if !reset && (busy || next == nil || activity.hasHeld) { return }
     let cursor = reset ? nil : next
     let id = UUID()
     stamp = id
+    activity.clearHeld()
     busy = true
     message = nil;continuation=nil
     defer { if stamp == id { busy = false } }
@@ -251,22 +262,43 @@ struct PageList<Item: Identifiable, Row: View>: View where Item.ID: Hashable {
       let merged = await withTaskCancellationHandler { await merging.value } onCancel: { merging.cancel() }
       try Task.checkCancellation()
       guard stamp == id, itemRevision == revision else { return }
-      let first = items.isEmpty
-      // Fade the first page in; later pages append without animating every inserted row.
-      var transaction = Transaction(animation: first ? .easeOut(duration: 0.25) : nil)
-      transaction.disablesAnimations = !first
-      withTransaction(transaction) {
-        items = merged.0
-        itemRevision &+= 1
-        next = boundary.next(page.next, after: cursor, reset: reset)
-        autoPage = (dynamicCards || autoMore) && merged.1
-        loaded = true
+      let apply = {
+        guard stamp == id, itemRevision == revision else { return }
+        let first = items.isEmpty
+        // Fade the first page in; later pages append without animating every inserted row.
+        var transaction = Transaction(animation: first ? .easeOut(duration: 0.25) : nil)
+        transaction.disablesAnimations = !first
+        withTransaction(transaction) {
+          items = merged.0
+          itemRevision &+= 1
+          next = boundary.next(page.next, after: cursor, reset: reset)
+          autoPage = (dynamicCards || autoMore) && merged.1
+          loaded = true
+        }
+      }
+      if !reset, activity.moving, !activity.nearBottom {
+        activity.hold(apply)
+      } else {
+        apply()
       }
     } catch { if stamp == id && !Task.isCancelled { boundary.failed(refresh: reset); message = error.localizedDescription;continuation = (error as? ServiceError)?.continuation } }
   }
 }
 /// Unobserved: read where loading is decided, never in the list's body.
-@MainActor final class PageListActivity { var active = true }
+@MainActor final class PageListActivity {
+  var active = true
+  private var held: (() -> Void)?
+  var hasHeld: Bool { held != nil }
+  var moving = false { didSet { if !moving { release() } } }
+  var nearBottom = false { didSet { if nearBottom { release() } } }
+  func hold(_ work: @escaping () -> Void) { held = work }
+  func clearHeld() { held = nil }
+  private func release() {
+    guard let work = held else { return }
+    held = nil
+    work()
+  }
+}
 
 /// Reads the channel environment for a `PageList` so its changes only reach this modifier:
 /// loads the first page once prepared and stops a manual load when the list leaves the screen.

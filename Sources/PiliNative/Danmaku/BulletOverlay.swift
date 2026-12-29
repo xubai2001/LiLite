@@ -4,7 +4,6 @@ import UIKit
 
 struct BulletOverlay: View {
   let items: [Bullet]
-  let time: Double
   @AppStorage("dm.opacity") private var opacity = 1.0
   @AppStorage("dm.area") private var displayArea = 0.5
   @AppStorage("dm.blocked") private var blocked = ""
@@ -25,7 +24,7 @@ struct BulletOverlay: View {
   var inspector: BulletInspector? = nil
   @Environment(\.scenePhase) private var scene
   @Environment(\.displayScale) private var displayScale
-  /// 0 = let the system pick the frame rate.
+  /// 0 = full ProMotion refresh rate for moving bullets.
   private let fps = 0
   var fullscreen = false
   @AppStorage("dm.fontSize") var normal = 15.0
@@ -42,8 +41,9 @@ struct BulletOverlay: View {
   }
   var body: some View {
     GeometryReader { geo in
-      BulletLayerSurface(scene: opacity > 0 && scene != .background ? layout : nil, player: clock,
-        inspector: inspector, fps: fps)
+      BulletLayerSurface(
+        scene: opacity > 0 ? layout : nil, player: clock,
+        inspector: inspector, fps: fps, backgroundPaused: scene == .background)
       .opacity(opacity).task(
         id: LayoutKey(
           size: geo.size, revision: revision, area: displayArea, inspect: opacity > 0, blocked: blocked, point: point, scale: displayScale,

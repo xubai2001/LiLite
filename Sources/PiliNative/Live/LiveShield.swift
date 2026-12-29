@@ -1,7 +1,7 @@
 import SwiftUI
 
-struct LiveShield: Decodable {
-  struct User: Decodable, Identifiable {
+struct LiveShield: Decodable, Equatable {
+  struct User: Decodable, Identifiable, Equatable {
     let uid: Int64, uname: String?
     var id: Int64 { uid }
   }

@@ -861,6 +861,9 @@ private struct ZoomSpring {
     guard !check() else { return }
     self.check = check
     let link = CADisplayLink(target: self, selector: #selector(tick))
+    let maxHz = Float(scene?.stage.window?.screen.maximumFramesPerSecond ?? 120)
+    link.preferredFrameRateRange = CAFrameRateRange(
+      minimum: min(80, maxHz), maximum: maxHz, preferred: maxHz)
     link.add(to: .main, forMode: .common)
     ticker = link
   }

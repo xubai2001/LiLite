@@ -11,13 +11,12 @@ enum NavigationHideMode: Int, Codable, CaseIterable, Identifiable {
   var label: String { self == .instant ? "即时" : "跟随滚动" }
 }
 struct RootTabReselect {
-  private var last: TimeInterval?, refreshed: TimeInterval?
+  private var refreshed: TimeInterval?
   mutating func shouldRefresh(_ tab: MainTab, atTop: Bool, now: TimeInterval) -> Bool {
     guard tab == .home || tab == .dynamics else { return false }
-    let quick = last.map { now >= $0 && now - $0 < 0.5 } ?? false
-    last = now
-    guard quick || atTop, refreshed.map({ now >= $0 && now - $0 >= 0.5 }) ?? true else { return false }
-    refreshed = now; return true
+    guard refreshed.map({ now >= $0 && now - $0 >= 0.6 }) ?? true else { return false }
+    refreshed = now
+    return true
   }
 }
 enum NavigationRules {

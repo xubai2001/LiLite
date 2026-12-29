@@ -13,6 +13,7 @@ struct MPVSnapshot {
   var width: Int64 = 0
   var height: Int64 = 0
   var loaded = false
+  var voConfigured = false
   var ended = false
   var failure: String?
 }
@@ -23,8 +24,10 @@ final class MPVCore: @unchecked Sendable {
   private var handle: OpaquePointer?
   private let handleLock = NSLock()
   private var liveHandle: OpaquePointer?
+  private var renderableGeneration: UUID?
   private let initialization = DispatchGroup()
   private let queue = DispatchQueue(label: "pili.mpv.client", qos: .userInitiated)
+  private var wakeupSource: DispatchSourceUserDataAdd?
   private let mailboxLock = NSLock()
   private var mailbox: MPVSnapshot?
   private var deliveryQueued = false
@@ -32,7 +35,7 @@ final class MPVCore: @unchecked Sendable {
   private var snapshot = MPVSnapshot()
   private var stopped = false
   private var active = false
-  private var pollScheduled = false
+  private var deferredPublishScheduled = false
   private var startupError: String?
   private var lastPublish = -Double.infinity
   private var entryID: Int64 = -1
@@ -43,6 +46,10 @@ final class MPVCore: @unchecked Sendable {
   private var seekTarget: Double?
 
   init() {
+    let source = DispatchSource.makeUserDataAddSource(queue: queue)
+    source.setEventHandler { [weak self] in self?.poll() }
+    wakeupSource = source
+    source.resume()
     queue.async(group: initialization) { [self] in initialize() }
   }
   /// Only the renderer needs the handle outside the client queue. Its first draw can
@@ -52,6 +59,20 @@ final class MPVCore: @unchecked Sendable {
     handleLock.lock()
     defer { handleLock.unlock() }
     return liveHandle
+  }
+  /// Returns the current generation once libmpv has loaded the file and configured its VO
+  /// with non-zero dimensions, so MPVRenderer only reports first-frame readiness for real video frames.
+  func activeRenderableGeneration() -> UUID? {
+    handleLock.lock()
+    defer { handleLock.unlock() }
+    return renderableGeneration
+  }
+  private func syncRenderableGeneration() {
+    let next: UUID? = (active && snapshot.loaded && snapshot.voConfigured && snapshot.width > 0 && snapshot.height > 0)
+      ? snapshot.generation : nil
+    handleLock.lock()
+    renderableGeneration = next
+    handleLock.unlock()
   }
   /// Immediately wakes mpv's core thread to abort any stalled network open/read/seek without
   /// waiting behind queued synchronous work on `pili.mpv.client`.
@@ -94,10 +115,14 @@ final class MPVCore: @unchecked Sendable {
     for property in ["time-pos", "duration", "speed", "demuxer-cache-time"] {
       mpv_observe_property(created, 0, property, MPV_FORMAT_DOUBLE)
     }
-    for property in ["pause", "paused-for-cache", "eof-reached"] {
+    for property in ["pause", "paused-for-cache", "eof-reached", "vo-configured"] {
       mpv_observe_property(created, 0, property, MPV_FORMAT_FLAG)
     }
     mpv_observe_property(created, 0, "video-out-params", MPV_FORMAT_NODE)
+    mpv_set_wakeup_callback(created, { raw in
+      guard let raw else { return }
+      Unmanaged<MPVCore>.fromOpaque(raw).takeUnretainedValue().wakeupSource?.add(data: 1)
+    }, Unmanaged.passUnretained(self).toOpaque())
   }
   static func message(_ code: Int32) -> String { String(cString: mpv_error_string(code)) }
   func observe(_ receiver: @escaping (MPVSnapshot) -> Void) {
@@ -146,6 +171,7 @@ final class MPVCore: @unchecked Sendable {
       guard let self, !self.stopped else { return }
       if let error = self.startupError {
         self.snapshot = MPVSnapshot(generation: generation)
+        self.syncRenderableGeneration()
         self.snapshot.failure = error
         self.publish()
         return
@@ -157,6 +183,7 @@ final class MPVCore: @unchecked Sendable {
       self.finishSeeks(false)
       self.snapshot = MPVSnapshot(generation: generation)
       self.snapshot.speed = Double(options["speed"] ?? "1") ?? 1
+      self.syncRenderableGeneration()
       self.entryID = -1
       self.needsExternalAudio = !(audio ?? "").isEmpty
       for (key, value) in options { mpv_set_property_string(handle, key, value) }
@@ -166,7 +193,7 @@ final class MPVCore: @unchecked Sendable {
       if code < 0 { self.snapshot.failure = Self.message(code) }
       self.snapshot.paused = paused
       self.publish()
-      self.schedulePoll()
+      self.wakeupSource?.add(data: 1)
     }
   }
   func stop() {
@@ -177,6 +204,7 @@ final class MPVCore: @unchecked Sendable {
       self.runAsync(["stop"])
       self.finishSeeks(false)
       self.snapshot = MPVSnapshot()
+      self.syncRenderableGeneration()
     }
   }
   func seek(_ seconds: Double, completion: @escaping (Bool) -> Void) {
@@ -242,13 +270,16 @@ final class MPVCore: @unchecked Sendable {
     seekTarget = nil
     if !pending.isEmpty { DispatchQueue.main.async { pending.forEach { $0(success) } } }
   }
-  private func schedulePoll() {
-    guard !stopped, active, !pollScheduled else { return }
-    pollScheduled = true
-    queue.asyncAfter(deadline: .now() + .milliseconds(25)) { [weak self] in
+  private func scheduleDeferredPublish() {
+    guard !stopped, active, !deferredPublishScheduled else { return }
+    deferredPublishScheduled = true
+    queue.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
       guard let self else { return }
-      self.pollScheduled = false
-      self.poll()
+      self.deferredPublishScheduled = false
+      guard !self.stopped, self.active else { return }
+      if ProcessInfo.processInfo.systemUptime - self.lastPublish >= 0.095 {
+        self.publish()
+      }
     }
   }
   private func seedLoadedProperties(_ handle: OpaquePointer) {
@@ -269,6 +300,7 @@ final class MPVCore: @unchecked Sendable {
     snapshot.cacheEnd = number("demuxer-cache-time", fallback: snapshot.cacheEnd)
     snapshot.paused = flag("pause", fallback: snapshot.paused)
     snapshot.buffering = flag("paused-for-cache", fallback: snapshot.buffering)
+    snapshot.voConfigured = flag("vo-configured", fallback: snapshot.voConfigured)
     var params = mpv_node()
     if mpv_get_property(handle, "video-out-params", MPV_FORMAT_NODE, &params) >= 0 {
       updateVideoSize(params)
@@ -295,19 +327,29 @@ final class MPVCore: @unchecked Sendable {
     snapshot.height = sideways ? width : height
   }
   private func poll() {
-    guard !stopped, active, let handle else { return }
+    guard !stopped, let handle else { return }
+    guard active else {
+      // Drain stale idle events so wakeup callback stops firing when stopped.
+      for _ in 0..<64 {
+        if mpv_wait_event(handle, 0).pointee.event_id == MPV_EVENT_NONE { break }
+      }
+      return
+    }
     var urgent = false
     var changed = false
+    var drained = 0
     // A bounded drain also lets queued speed/seek/pause commands run during event bursts.
     for _ in 0..<256 {
       let event = mpv_wait_event(handle, 0).pointee
       if event.event_id == MPV_EVENT_NONE { break }
+      drained += 1
       switch event.event_id {
       case MPV_EVENT_START_FILE:
         entryID = event.data.assumingMemoryBound(to: mpv_event_start_file.self).pointee.playlist_entry_id
       case MPV_EVENT_FILE_LOADED:
         seedLoadedProperties(handle)
         snapshot.loaded = true
+        syncRenderableGeneration()
         if needsExternalAudio {
           var audioID: Int64 = 0
           if mpv_get_property(handle, "aid", MPV_FORMAT_INT64, &audioID) < 0 || audioID <= 0 {
@@ -362,17 +404,28 @@ final class MPVCore: @unchecked Sendable {
           case "pause": snapshot.paused = flag; urgent = true
           case "paused-for-cache": snapshot.buffering = flag; urgent = true
           case "eof-reached": snapshot.ended = flag; urgent = true
+          case "vo-configured":
+            snapshot.voConfigured = flag
+            syncRenderableGeneration()
+            urgent = true
           default: break
           }
         } else if name == "video-out-params", value.format == MPV_FORMAT_NODE {
           updateVideoSize(data.assumingMemoryBound(to: mpv_node.self).pointee)
+          syncRenderableGeneration()
           urgent = true
         }
       default: break
       }
     }
-    if urgent || (changed && ProcessInfo.processInfo.systemUptime - lastPublish >= 0.1) { publish() }
-    schedulePoll()
+    if urgent || (changed && ProcessInfo.processInfo.systemUptime - lastPublish >= 0.1) {
+      publish()
+    } else if changed {
+      scheduleDeferredPublish()
+    }
+    if drained >= 256 {
+      wakeupSource?.add(data: 1)
+    }
   }
   private func publish() {
     lastPublish = ProcessInfo.processInfo.systemUptime
@@ -404,9 +457,15 @@ final class MPVCore: @unchecked Sendable {
       handleLock.lock()
       let h = handle
       liveHandle = nil
+      renderableGeneration = nil
       handle = nil
       handleLock.unlock()
-      if let h { mpv_terminate_destroy(h) }
+      wakeupSource?.cancel()
+      wakeupSource = nil
+      if let h {
+        mpv_set_wakeup_callback(h, nil, nil)
+        mpv_terminate_destroy(h)
+      }
     }
   }
 }

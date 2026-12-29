@@ -60,7 +60,9 @@ struct InteractionScaleOptions: View {
   }
 }
 struct PlaybackCover: View {
-  let title: String, url: URL?, enabled: Bool, play: () -> Void
+  let title: String, url: URL?, enabled: Bool
+  var showPlayButton: Bool = true
+  let play: () -> Void
   var body: some View {
     ZStack {
       Color.black
@@ -71,10 +73,12 @@ struct PlaybackCover: View {
           Color.clear
         }
       }
-      Button(action: play) {
-        Image(systemName: "play.circle.fill").font(.system(size: 52)).symbolRenderingMode(.palette)
-          .foregroundStyle(.white, .black.opacity(0.65))
-      }.buttonStyle(.plain).disabled(!enabled).accessibilityLabel("播放" + title)
+      if showPlayButton {
+        Button(action: play) {
+          Image(systemName: "play.circle.fill").font(.system(size: 52)).symbolRenderingMode(.palette)
+            .foregroundStyle(.white, .black.opacity(0.65))
+        }.buttonStyle(.plain).disabled(!enabled).accessibilityLabel("播放" + title)
+      }
     }.clipped()
   }
 }

@@ -8,6 +8,7 @@ struct CatalogGrid<Content: View>: View {
   @ViewBuilder let content: () -> Content
   @AppStorage("grid.recommendWidth") private var homeWidth = 240.0
   @AppStorage("grid.cardWidth") private var defaultWidth = 240.0
+  @AppStorage("feed.singleColumn") private var singleColumn = false
   @Environment(\.dynamicTypeSize) private var textSize
   @State private var columns: Int?
   var body: some View {
@@ -15,8 +16,9 @@ struct CatalogGrid<Content: View>: View {
     let large = textSize.isAccessibilitySize
     // Until measured, guess from the window so a new page lays its cells out once, not as one
     // column first and then again as two.
-    let count = columns ?? InterfacePresentation.columns(
+    let measured = columns ?? InterfacePresentation.columns(
       width: Double(WindowCanvas.shared.size.width) - 2 * gap, gap: gap, desired: limit, accessible: large)
+    let count = (home && singleColumn) ? 1 : measured
     LazyVGrid(
       columns: Array(
         repeating: GridItem(.flexible(minimum: 0), spacing: gap, alignment: .topLeading),

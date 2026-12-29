@@ -236,19 +236,23 @@ struct DetailView: View {
     let decoration = ZStack(alignment: .bottom) {
       if showBullets && !theater {
         BulletOverlay(
-          items: model.bullets, time: model.seconds, revision: model.revision,
+          items: model.bullets, revision: model.revision,
           clock: model.engine, inspector: bulletInspector)
       }
     }
+    let showCover = !model.videoFrameReady && model.error == nil
     let input = ZStack {
-      // With autoplay the player stays black until the first frame, like the original client;
-      // the cover only stands in when playback waits for a tap.
-      if !autoplay && !model.hasPlayed && !model.playing && model.seconds < 0.25, let cover = video.cover {
+      // Keep the cover image visible until the first video frame is actually rendered on screen
+      // so opening a video transitions seamlessly from cover to live picture without flashing black.
+      if let cover = video.cover {
         SiteThumbnail(url: cover) {
           $0.resizable().scaledToFit()
         } placeholder: {
           Color.clear
-        }.allowsHitTesting(false).accessibilityHidden(true)
+        }
+        .opacity(showCover ? 1 : 0)
+        .animation(.easeOut(duration: 0.14), value: showCover)
+        .allowsHitTesting(false).accessibilityHidden(true)
       }
       if model.ready {
         PlayerGestures(
@@ -273,10 +277,10 @@ struct DetailView: View {
         .foregroundStyle(.white).padding(.horizontal, 32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black)
-      } else if !model.ready && detailError == nil {
+      } else if !model.videoFrameReady && detailError == nil && (autoplay || model.playing) {
         DelayedSpinner()
       }
-      if model.ready && model.error == nil { PlayerBufferingIndicator(player: model.engine) }
+      if model.ready && model.videoFrameReady && model.error == nil { PlayerBufferingIndicator(player: model.engine) }
       StoryFinish(model: model)
       if let offer=continueBadge(video){VStack{Spacer();HStack{offer;Spacer()}.padding(.leading,8)}.padding(.bottom,52)}
     }
@@ -595,7 +599,7 @@ struct DetailView: View {
       if let cid, prepared == ticket(video, cid) {
         videoSurface(video)
       } else {
-        PlaybackCover(title: video.title, url: video.cover, enabled: cid != nil) {
+        PlaybackCover(title: video.title, url: video.cover, enabled: cid != nil, showPlayButton: !autoplay) {
           guard let cid, detailOwner == (accounts.state.active ?? "") else { return }
           manualTicket = ticket(video, cid)
           retryPlayback += 1

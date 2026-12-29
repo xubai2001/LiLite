@@ -29,7 +29,6 @@ struct Theater: View {
   @AppStorage("player.edgeToEdge") private var edgeToEdge = false
   @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
   @Environment(\.dynamicTypeSize) private var textSize
-  @Environment(\.scenePhase) private var scenePhase
   @GestureState private var pinchActive = false
   @State private var visible = true
   @State private var editing = false
@@ -42,11 +41,10 @@ struct Theater: View {
   @State private var routeVolume = false
   @State private var volumeSequence = 0
   @State private var pulse = 0
-  /// Fullscreen: the panel open under the bar, the scrubbed time, and the brief lock offer. The
+  /// Fullscreen: the panel open under the bar, and the brief lock offer. The
   /// lock is offered from the moment the controls go (in the same frame, so play turns into it
   /// in place) until `lockExpired`, 3 s later.
   @State private var panel: String?
-  @State private var scrub: Double?
   @State private var lockExpired = false
   @State private var lockPulse = 0
   /// Locked: a tap on the picture shows how to unlock for a moment.
@@ -252,16 +250,11 @@ struct Theater: View {
           wake()
         }
       }
-      .onChange(of: scenePhase) { _, phase in
-        resetTransientTouch()
-        if phase == .active { wake() }
-      }
       .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
         resetTransientTouch()
       }
       .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
         resetTransientTouch()
-        wake()
       }
       .onDisappear {
         clock.close()
@@ -304,16 +297,16 @@ struct Theater: View {
           return
         }
         guard !Task.isCancelled, clock.playing, panel == nil, !editing else { return }
-        let touching: Bool = touch.pinching || touch.horizontalSeek != nil
+        let touching: Bool = touch.pinching || touch.isHorizontalSeeking
         let reading: Bool = controlsFocused || voiceOver
         if !touching && !reading { visible = false }
       }
       // A seek by sliding over the picture puts the controls away when it ends, as the official
       // client does. Defer so the active drag gesture finishes cleanly before controls unmount.
-      .onChange(of: touch.horizontalSeek == nil) { _, ended in
-        if ended, visible, !voiceOver, panel == nil {
+      .onChange(of: touch.isHorizontalSeeking) { _, active in
+        if !active, visible, !voiceOver, panel == nil {
           afterTouch {
-            if touch.horizontalSeek == nil, visible, !voiceOver, panel == nil { visible = false }
+            if !touch.isHorizontalSeeking, visible, !voiceOver, panel == nil { visible = false }
           }
         }
       }
@@ -461,8 +454,8 @@ struct Theater: View {
           Spacer(minLength: 0)
           if !live, clock.duration > 0 {
             FullscreenSeekBar(
-              clock: clock, readout: clock.readout, seek: jump, editing: edit,
-              external: touch.horizontalSeek, marks: marks, scrub: $scrub)
+              clock: clock, readout: clock.readout, scrubState: touch.scrubState,
+              seek: jump, editing: edit, marks: marks)
           }
           ZStack(alignment: .topLeading) {
             if let open {
@@ -479,17 +472,13 @@ struct Theater: View {
         // Landscape gets its margins from the safe area; a portrait screen has none at the sides.
         .padding(edges)
         .transition(.opacity)
-        if previews, let scrub, let timeline {
-          VStack {
-            Spacer(minLength: 0)
-            HStack {
-              Spacer(minLength: 0)
-              ShotPreview(state: timeline, seconds: scrub, limit: CGSize(width: 228, height: 128), corner: 12, framed: true)
-                .shadow(color: .black.opacity(0.35), radius: 8, y: 2)
-            }
-            .padding(.trailing, insets.trailing + (size.width < size.height ? 16 : 24)).padding(.bottom, insets.bottom + 124)
-          }
-          .allowsHitTesting(false).transition(.opacity)
+        if previews, let timeline {
+          ScrubPreviewOverlay(
+            scrubState: touch.scrubState, timeline: timeline,
+            limit: CGSize(width: 228, height: 128), corner: 12, shadowRadius: 8,
+            trailingPadding: insets.trailing + (size.width < size.height ? 16 : 24),
+            bottomPadding: insets.bottom + 124
+          )
         }
       }
       // The reference player's clear-screen lock: as the rows fade out, the lock fades in where
@@ -523,7 +512,6 @@ struct Theater: View {
     .animation(PlayerChromeMotion.fade, value: visible)
     .animation(PlayerChromeMotion.fade, value: lockExpired)
     .animation(PlayerChromeMotion.panel, value: panel)
-    .animation(PlayerChromeMotion.fade, value: scrub == nil)
     .accessibilityElement(children: .contain).accessibilityFocused($controlsFocused)
   }
   private func fullscreenShade(open: Bool, height: CGFloat) -> some View {
@@ -667,18 +655,12 @@ struct Theater: View {
           bottomBar(width: width)
         }
         .transition(PlayerChromeMotion.bar(.bottom))
-        if previews, let scrub, let timeline {
-          // The frame being scrubbed to, framed on the right above the bar as in fullscreen.
-          VStack {
-            Spacer(minLength: 0)
-            HStack {
-              Spacer(minLength: 0)
-              ShotPreview(state: timeline, seconds: scrub, limit: CGSize(width: 160, height: 90), framed: true)
-                .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
-            }
-            .padding(.trailing, 12).padding(.bottom, 78)
-          }
-          .allowsHitTesting(false).transition(.opacity)
+        if previews, let timeline {
+          ScrubPreviewOverlay(
+            scrubState: touch.scrubState, timeline: timeline,
+            limit: CGSize(width: 160, height: 90), corner: 8, shadowRadius: 6,
+            trailingPadding: 12, bottomPadding: 78
+          )
         }
         if fullscreen && (slots.edgeLeading != nil || slots.edgeTrailing != nil) {
           HStack(spacing: 0) {
@@ -693,13 +675,13 @@ struct Theater: View {
       } else if !live, clock.duration > 0,
         (ViewportProgress(rawValue: progress) ?? .always).visible(
           fullscreen: fullscreen, controls: visible,
-          seeking: touch.horizontalSeek != nil || editing)
+          seeking: touch.isHorizontalSeeking || editing)
       {
         VStack {
           Spacer()
           ViewportSeekBar(
-            clock: clock, readout: clock.readout, seek: jump, editing: edit, compact: true, external: touch.horizontalSeek,
-            marks: marks,timeline:timeline)
+            clock: clock, readout: clock.readout, scrubState: touch.scrubState,
+            seek: jump, editing: edit, compact: true, marks: marks, timeline: timeline)
         }
         .transition(.opacity)
       }
@@ -737,13 +719,13 @@ struct Theater: View {
       } else if !live, clock.duration > 0,
         (ViewportProgress(rawValue: progress) ?? .always).visible(
           fullscreen: false, controls: visible,
-          seeking: touch.horizontalSeek != nil || editing)
+          seeking: touch.isHorizontalSeeking || editing)
       {
         VStack {
           Spacer()
           ViewportSeekBar(
-            clock: clock, readout: clock.readout, seek: jump, editing: edit, compact: true, external: touch.horizontalSeek,
-            marks: marks, timeline: timeline)
+            clock: clock, readout: clock.readout, scrubState: touch.scrubState,
+            seek: jump, editing: edit, compact: true, marks: marks, timeline: timeline)
         }
         .transition(.opacity)
       }
@@ -764,11 +746,11 @@ struct Theater: View {
       }.accessibilityLabel(clock.playing ? "暂停" : "播放").disabled(!clock.ready)
       if !live, clock.duration > 0 {
         ViewportSeekBar(
-          clock: clock, readout: clock.readout, seek: jump, editing: edit, compact: false,
-          external: touch.horizontalSeek, marks: marks, timeline: timeline,
-          scrubbed: { scrub = $0 })
+          clock: clock, readout: clock.readout, scrubState: touch.scrubState,
+          seek: jump, editing: edit, compact: false, marks: marks, timeline: timeline,
+          publishesScrub: true)
           .padding(.leading, 4).padding(.trailing, 12)
-        CompactClock(readout: clock.readout, time: scrub ?? touch.horizontalSeek, duration: clock.duration)
+        CompactClock(readout: clock.readout, scrubState: touch.scrubState, duration: clock.duration)
           .padding(.trailing, 4)
       } else {
         if live {
@@ -847,8 +829,8 @@ struct Theater: View {
     VStack(spacing: 0) {
       if !live, clock.duration > 0 {
         FullscreenSeekBar(
-          clock: clock, readout: clock.readout, seek: jump, editing: edit,
-          external: touch.horizontalSeek, marks: marks, scrub: $scrub, compact: true)
+          clock: clock, readout: clock.readout, scrubState: touch.scrubState,
+          seek: jump, editing: edit, marks: marks, compact: true)
           .padding(.horizontal, 12)
           // Its touch band ends where the buttons begin, so it never steals their taps.
           .padding(.bottom, -4)
@@ -946,12 +928,12 @@ struct Theater: View {
     touch.pinching = false
   }
   private func resetTransientTouch() {
-    initialZoom = nil
-    touch.pinching = false
-    touch.ignorePanBefore = 0
-    touch.horizontalSeek = nil
-    editing = false
-    scrub = nil
+    if initialZoom != nil { initialZoom = nil }
+    if touch.pinching { touch.pinching = false }
+    if touch.ignorePanBefore != 0 { touch.ignorePanBefore = 0 }
+    if touch.horizontalSeek != nil { touch.horizontalSeek = nil }
+    if editing { editing = false }
+    if touch.scrubState.scrub != nil { touch.scrubState.scrub = nil }
   }
 }
 

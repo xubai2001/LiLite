@@ -15,6 +15,8 @@ import UIKit
   private var state = MPVSnapshot()
   private let items = CurrentValueSubject<AnyObject?, Never>(nil)
   private let changes = PassthroughSubject<Void, Never>()
+  private let firstFrameSubject = CurrentValueSubject<Bool, Never>(false)
+  private(set) var hasRenderedVideoFrame = false
   private var normalSpeed: Float = 1
   private var volume: Float = 1
   private var muted = false
@@ -29,6 +31,8 @@ import UIKit
   private var picture: MPVPiPSession?
   private var preferredHardware = "videotoolbox"
   private var backgrounded = false
+  private var usedSoftwarePiPInBackground = false
+  private var disabledVideoInBackground = false
   private var suspendBgTask: UIBackgroundTaskIdentifier = .invalid
   var backgroundOverride: Bool?
   var audioOnly = false { didSet { updateVideoTrack() } }
@@ -41,6 +45,7 @@ import UIKit
   var playbackDuration: Double { state.duration }
   var playbackSize: CGSize { CGSize(width: Int(state.width), height: Int(state.height)) }
   var playbackReady: Bool { state.loaded && state.failure == nil && currentItem != nil }
+  var firstFramePublisher: AnyPublisher<Bool, Never> { firstFrameSubject.eraseToAnyPublisher() }
   var playbackBuffers: [ClosedRange<Double>] {
     state.cacheEnd > state.position ? [state.position...state.cacheEnd] : []
   }
@@ -85,6 +90,12 @@ import UIKit
     super.init()
     backgrounded = inBackground
     client.observe { [weak self] value in self?.receive(value) }
+    renderer.onFirstFrameRendered = { [weak self] gen in
+      guard let self, self.currentItem?.generation == gen, !self.hasRenderedVideoFrame else { return }
+      self.hasRenderedVideoFrame = true
+      self.firstFrameSubject.send(true)
+      self.changes.send()
+    }
     interruptions = PlaybackSessionEvents { [weak self] signal in self?.interruption(signal) }
     let observed = [
       UIApplication.willResignActiveNotification,
@@ -135,35 +146,74 @@ import UIKit
       Task { @MainActor in self?.endSuspendBackgroundTask() }
     }
     let hasActiveItem = currentItem != nil
-    let position = hasActiveItem ? currentTime().seconds : 0
-    let host = ProcessInfo.processInfo.systemUptime
-    let rate = hasActiveItem && timeControlStatus == .playing ? Double(self.rate) : 0
-    let done = renderer.setSuspended(true, wait: true)
+    let needsSoftwarePiP = hasActiveItem && !audioOnly && picture?.keepsVideo == true
+    usedSoftwarePiPInBackground = needsSoftwarePiP
+    let done = renderer.setSuspended(true, softwarePiP: needsSoftwarePiP, wait: true)
     done.notify(queue: .main) { [weak self] in
       MainActor.assumeIsolated { self?.endSuspendBackgroundTask() }
     }
-    if hasActiveItem {
+    guard hasActiveItem else { return }
+    if needsSoftwarePiP {
+      disabledVideoInBackground = false
+      let position = currentTime().seconds
+      let host = ProcessInfo.processInfo.systemUptime
+      let rate = timeControlStatus == .playing ? Double(self.rate) : 0
       core.rebindVideo(
         hardware: preferredHardware == "no" ? "no" : "videotoolbox-copy",
-        enabled: !audioOnly && picture?.keepsVideo == true,
+        enabled: true,
         position: position, rate: rate, host: host, after: done)
       refreshBackgroundPolicy()
+    } else {
+      // Non-PiP background: GL context/shaders/FBOs stay warm (just blocked after glFinish).
+      // Apply background pause policy first; only disable video decoding if audio actually
+      // keeps playing in background so paused sessions need zero re-attach on return.
+      refreshBackgroundPolicy(allowPause: true, touchVideoTrack: false)
+      if !audioOnly && rate > 0 {
+        disabledVideoInBackground = true
+        core.set("vid", "no")
+      } else {
+        disabledVideoInBackground = false
+      }
     }
+  }
+  /// Upgrades an already-backgrounded non-PiP player to software PiP if AVKit starts PiP late.
+  func ensureBackgroundPiPRenderer() {
+    guard backgrounded, !usedSoftwarePiPInBackground, currentItem != nil, !audioOnly else { return }
+    usedSoftwarePiPInBackground = true
+    disabledVideoInBackground = false
+    let position = currentTime().seconds
+    let host = ProcessInfo.processInfo.systemUptime
+    let rate = timeControlStatus == .playing ? Double(self.rate) : 0
+    let done = renderer.setSuspended(true, softwarePiP: true, wait: false)
+    core.rebindVideo(
+      hardware: preferredHardware == "no" ? "no" : "videotoolbox-copy",
+      enabled: true,
+      position: position, rate: rate, host: host, after: done)
   }
   private func restoreFromBackgroundIfNeeded() {
     guard backgrounded else { return }
     backgrounded = false
     endSuspendBackgroundTask()
+    let wasPiP = usedSoftwarePiPInBackground
+    let hadDisabledVideo = disabledVideoInBackground
+    usedSoftwarePiPInBackground = false
+    disabledVideoInBackground = false
     let hasActiveItem = currentItem != nil
-    let position = hasActiveItem ? currentTime().seconds : 0
-    let host = ProcessInfo.processInfo.systemUptime
-    let rate = hasActiveItem && timeControlStatus == .playing ? Double(self.rate) : 0
     let ready = renderer.setSuspended(false)
-    if hasActiveItem {
+    guard hasActiveItem else { return }
+    if wasPiP {
+      // Returning from software PiP: rebind HW decoder and align video track cleanly.
+      let position = currentTime().seconds
+      let host = ProcessInfo.processInfo.systemUptime
+      let rate = timeControlStatus == .playing ? Double(self.rate) : 0
       core.rebindVideo(
         hardware: preferredHardware, enabled: !audioOnly,
         position: position, rate: rate, host: host, after: ready)
-      updateVideoTrack()
+    } else if hadDisabledVideo && !audioOnly {
+      // Returning from background audio: GL context and shaders stayed warm, and mpv 0.41's
+      // mp_switch_track_n natively seeks only the video demuxer to the live audio clock on
+      // `vid=auto` without flushing audio or stalling playback.
+      core.set("vid", "auto")
     }
   }
   deinit {
@@ -207,6 +257,9 @@ import UIKit
     state.speed = Double(normalSpeed)
     state.paused = !autoplay
     ended = false
+    hasRenderedVideoFrame = false
+    firstFrameSubject.send(false)
+    disabledVideoInBackground = false
     items.send(item)
     let defaults = UserDefaults.standard
     let hardware = defaults.object(forKey: DecoderPreference.enabledKey) as? Bool ?? true
@@ -222,10 +275,14 @@ import UIKit
     let hysteresis = min(4.0, seconds / 4.0)
     let sync = PresentationMode.current
     let filters = AudioFilterChoice.current(volume)
-    let hwdec: String = backgrounded && preferredHardware != "no" ? "videotoolbox-copy" : preferredHardware
+    let hwdec: String = backgrounded && usedSoftwarePiPInBackground && preferredHardware != "no"
+      ? "videotoolbox-copy" : preferredHardware
     let maxBytes = max(4 * 1024 * 1024, buffer)
     let backBytes = max(4 * 1024 * 1024, min(buffer, 16 * 1024 * 1024))
-    let videoSync: String = sync == .system ? PresentationMode.resample.rawValue : sync.rawValue
+    // Default "system" sync uses audio clock so un-paced GL draws never trigger audio-resample
+    // drift on 120Hz ProMotion displays; explicit display-resample modes supply display-fps-override.
+    let videoSync: String = sync == .system ? PresentationMode.audio.rawValue : sync.rawValue
+    let screenHz = Int(max(60, (UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.screen.maximumFramesPerSecond) ?? 60))
     let af: String = filters.isEmpty ? "" : "lavfi=[\(filters)]"
     let options: [String: String] = [
       "hwdec": hwdec,
@@ -237,8 +294,8 @@ import UIKit
       "demuxer-max-bytes": String(maxBytes),
       "demuxer-max-back-bytes": String(backBytes),
       "speed": String(normalSpeed),
-      // "系统自动" on mpv is the original's default, display-resample.
       "video-sync": videoSync,
+      "display-fps-override": String(screenHz),
       "autosync": String(PresentationMode.smoothing),
       "af": af,
     ]
@@ -304,6 +361,9 @@ import UIKit
     core.stop()
     currentItem = nil
     state = MPVSnapshot()
+    hasRenderedVideoFrame = false
+    firstFrameSubject.send(false)
+    disabledVideoInBackground = false
     picture?.stopPlayback()
     items.send(nil)
     changes.send()
@@ -365,7 +425,7 @@ import UIKit
     if picture == nil { picture = MPVPiPSession(player: self) }
     picture?.attach(to: window)
   }
-  func refreshBackgroundPolicy(allowPause: Bool = true) {
+  func refreshBackgroundPolicy(allowPause: Bool = true, touchVideoTrack: Bool = true) {
     if allowPause, UIApplication.shared.applicationState == .background, !continuesInBackground, rate > 0 {
       let item = currentItem
       let speed = rate
@@ -375,7 +435,7 @@ import UIKit
         backgroundRate = speed
       }
     }
-    updateVideoTrack()
+    if touchVideoTrack { updateVideoTrack() }
   }
   private func updateVideoTrack() {
     core.set("vid", audioOnly || (backgrounded && picture?.keepsVideo != true) ? "no" : "auto")

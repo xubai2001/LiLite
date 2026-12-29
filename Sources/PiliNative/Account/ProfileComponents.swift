@@ -13,7 +13,8 @@ struct ProfileAvatar: View {
   var pendant: URL? = nil
   /// Reserve the frame's vertical overhang in the layout, for places that clip (list rows).
   var reservesPendant = false
-  @AppStorage("appearance.decorate") private var decorate = true
+  @Environment(\.socialDisplay) private var envSocialDisplay
+  private var decorate: Bool { (envSocialDisplay ?? .stored).decorate }
   var body: some View {
     avatar.padding(.vertical, reservesPendant && decorate && pendant != nil ? size * 0.375 : 0)
   }

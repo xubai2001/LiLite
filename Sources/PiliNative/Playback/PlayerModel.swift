@@ -10,6 +10,7 @@ final class PlayerModel: ObservableObject {
   private var sessionUpdates: AnyCancellable?
   private var recalls: AnyCancellable?, soundUpdates: AnyCancellable?
   private var clockModeUpdates: AnyCancellable?
+  private var firstFrameWatch: AnyCancellable?
   private var soundTask: Task<Void, Never>?, progressiveVolume: AudioMeasurements?
   private static let audioSessionQueue = DispatchQueue(label: "pilinative.player.audioSession", qos: .userInitiated)
   private let systemMedia = SystemMediaControls()
@@ -26,6 +27,7 @@ final class PlayerModel: ObservableObject {
   @Published var duration = 0.0
   @Published var playing = false
   @Published private(set) var hasPlayed = false
+  @Published private(set) var videoFrameReady = false
   @Published private(set) var pictureSize = CGSize.zero
   @Published var ready = false
   @Published var error: String?
@@ -66,6 +68,14 @@ final class PlayerModel: ObservableObject {
     let av = PlaybackEngineKind.selected == .mpv ? nil : AVPlayer()
     avPlayer = av
     engine = av ?? MPVPlayer()
+    firstFrameWatch = engine.firstFramePublisher
+      .removeDuplicates()
+      .sink { [weak self] rendered in
+        guard let self else { return }
+        if rendered && !self.videoFrameReady {
+          self.videoFrameReady = true
+        }
+      }
     captionChange=captions.objectWillChange.sink{[weak self] _ in
       self?.lastCaptionSpan = nil
       self?.objectWillChange.send()
@@ -547,6 +557,9 @@ final class PlayerModel: ObservableObject {
         }
         if self.ready, self.engine.rate > 0 {
           if instant > 0 && !self.hasPlayed { self.hasPlayed = true }
+          if !self.videoFrameReady && instant > 0.35 && self.engine.playbackSize == .zero {
+            self.videoFrameReady = true
+          }
           self.history.record(instant, duration: self.duration)
           if instant > 0, let (key, cid) = self.pendingPart {
             LastArchivePart.played(key, cid: cid)
@@ -1333,7 +1346,10 @@ final class PlayerModel: ObservableObject {
     ready = false
     sizeObserver?.invalidate()
     sizeObserver = nil
-    if !keepPictureSize { pictureSize = .zero }
+    if !keepPictureSize {
+      pictureSize = .zero
+      videoFrameReady = false
+    }
     bridge?.close()
     bridge = nil
     legacyBridge?.close(); legacyBridge = nil; legacyPlan = nil
@@ -1379,6 +1395,7 @@ final class PlayerModel: ObservableObject {
     progressivePreview = false
     progressiveVolume = nil
     hasPlayed = false
+    videoFrameReady = false
     storyEnded = false
     timeline.reset(nil)
     PlaybackSleepTimer.shared.unbind(engine)

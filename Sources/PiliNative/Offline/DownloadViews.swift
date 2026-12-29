@@ -170,7 +170,7 @@ struct OfflinePlayer: View {
     let overlay = ZStack {
       if showComments {
         BulletOverlay(
-          items: bullets, time: seconds, revision: revision, clock: player,
+          items: bullets, revision: revision, clock: player,
           inspector: inspector, fullscreen: true)
       }
     }

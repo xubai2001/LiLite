@@ -3,8 +3,8 @@ import SwiftUI
 struct ProfileView: View {
   @EnvironmentObject var accounts: AccountContext
   @EnvironmentObject private var indicators: UnreadIndicators
-  @Environment(\.dynamicTypeSize) private var textSize
   @AppStorage("badge.messageMode") private var messageMode = 2
+  @AppStorage("agent.showInProfile") private var showAgentInProfile = true
   @AppStorage(NavigationLayout.key) private var pageLayout = Data()
   @ObservedObject private var store = ProfileStore.shared
   private var profile: AccountProfile? { accounts.state.active.flatMap { store.profiles[$0] } }
@@ -18,10 +18,14 @@ struct ProfileView: View {
       let fields = NavigationLayout.read(pageLayout).mineTabs
       List {
         profileHeader
-        Section {
-          libraryShortcuts
-        }.listRowInsets(EdgeInsets()).listRowBackground(Color.clear).listRowSeparator(.hidden)
-        // Watch history, when shown, comes first right under the 历史 / 稍后再看 / 收藏 / 离线 shortcuts.
+        if showAgentInProfile {
+          Section {
+            NavigationLink { DeferredPage { AgentChatView() } } label: {
+              SettingsRowLabel(title: "Agent 模式", symbol: "sparkles", color: .indigo)
+            }.piliCompactRowInsets()
+          }
+        }
+        // Watch history, when shown, comes first right under the Agent card.
         if fields.contains(.history) { shelf(.history) }
         ForEach(fields.filter { $0 != .history }) { shelf($0) }
         libraryLinks
@@ -78,83 +82,84 @@ struct ProfileView: View {
     }.listRowBackground(Color.clear).listRowSeparator(.hidden)
       .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 4, trailing: 0))
   }
-  private var libraryShortcuts: some View {
-    let columns = Array(repeating: GridItem(.flexible(), spacing: 10), count: textSize.isAccessibilitySize ? 2 : 4)
-    return LazyVGrid(columns: columns, spacing: 10) {
-      Button {
-        if let uid = accounts.state.owner(.history) { destination = .history(uid) }
-        else if accounts.state.active != nil { destination = .accountUses }
-        else { destination = .login }
-      } label: { ProfileShortcut(title: "历史", symbol: "clock.arrow.circlepath", color: .blue) }
-        .accessibilityLabel("观看历史")
-      Button {
-        if let uid = accounts.state.active { destination = .later(uid) }
-        else { destination = .login }
-      } label: { ProfileShortcut(title: "稍后再看", symbol: "text.badge.plus", color: .orange) }
-      Button {
-        if let uid = accounts.state.active { destination = .favorites(uid) }
-        else { destination = .login }
-      } label: { ProfileShortcut(title: "收藏", symbol: "star.fill", color: .yellow) }
-        .accessibilityLabel("我的收藏")
-      Button { destination = .downloads } label: {
-        ProfileShortcut(title: "离线", symbol: "arrow.down.circle.fill", color: .purple)
-      }.accessibilityLabel("离线缓存")
-    }.buttonStyle(.plain)
-  }
-  /// Primary utilities kept directly on the 我的 page for one-tap access.
-  @ViewBuilder private var libraryLinks: some View {
-    let layout = NavigationLayout.read(pageLayout)
-    Section("工具与服务") {
-      NavigationLink { DeferredPage { AgentChatView() } } label: {
-        HStack {
-          SettingsRowLabel(title: "AI Agent 助手", symbol: "sparkles", color: .purple)
-          Spacer(minLength: 8)
-          Text("对话控制全应用").font(.caption).foregroundStyle(.secondary)
-        }
-      }.piliCompactRowInsets()
-      NavigationLink { DeferredPage { ListenView() } } label: {
-        SettingsRowLabel(title: "听视频", symbol: "headphones", color: .pink)
-      }.piliCompactRowInsets()
-      if let active = accounts.state.active {
-        if !layout.mineTabs.contains(.subscribed) {
-          NavigationLink { DeferredPage { Subscriptions(uid: active) } } label: {
-            SettingsRowLabel(title: "我的订阅", symbol: "rectangle.stack.fill", color: .orange)
-          }.piliCompactRowInsets()
-        }
-        // The bell lives in the home header; without that tab this is its only way in.
-        if !layout.tabs.contains(.home) {
-          NavigationLink { DeferredPage { Inbox() } } label: {
-            HStack {
-              SettingsRowLabel(title: "消息中心", symbol: "bubble.left.and.bubble.right.fill", color: .blue)
-              Spacer(minLength: 8)
-              if let unread = UnreadTotals.label(indicators.count(for: active, messages: true), mode: messageMode) {
-                Text(verbatim: unread).font(.caption.weight(.bold)).monospacedDigit().foregroundStyle(.white)
-                  .padding(.horizontal, 7).frame(minWidth: 22, minHeight: 22)
-                  .background(Color.red, in: Capsule())
-              }
-            }
-          }.piliCompactRowInsets()
-        }
-      }
-    }
-  }
-  /// Consolidated entry points for account/privacy/records and categorized app settings.
-  private var managementLinks: some View {
-    Section("管理与设置") {
+
+  /// Official 轻哩 Group 1: 消息中心 / 稍后再看 / 离线缓存 / 听视频 / 我的订阅 / 主题装扮
+  private var libraryLinks: some View {
+    Section {
       NavigationLink {
-        DeferredPage { AccountManagementView(onRefresh: { Task { await refresh() } }) }
+        DeferredPage {
+          if accounts.state.active != nil { Inbox() } else { QRLoginView() }
+        }
       } label: {
         HStack {
-          SettingsRowLabel(title: "账号与隐私", symbol: "person.badge.shield.checkmark.fill", color: .indigo)
+          SettingsRowLabel(title: "消息中心", symbol: "bubble.left.and.bubble.right.fill", color: .blue)
           Spacer(minLength: 8)
-          let count = accounts.state.accounts.count
-          if count > 1 {
-            Text("\(count) 个账号").font(.caption).foregroundStyle(.secondary)
+          if let active = accounts.state.active,
+            let unread = UnreadTotals.label(indicators.count(for: active, messages: true), mode: messageMode)
+          {
+            Text(verbatim: unread).font(.caption.weight(.bold)).monospacedDigit().foregroundStyle(.white)
+              .padding(.horizontal, 7).frame(minWidth: 22, minHeight: 22)
+              .background(Color.red, in: Capsule())
           }
         }
       }.piliCompactRowInsets()
+
+      NavigationLink {
+        DeferredPage {
+          if let uid = accounts.state.active { CloudLibraryView(kind: .later, uid: uid) }
+          else { QRLoginView() }
+        }
+      } label: {
+        SettingsRowLabel(title: "稍后再看", symbol: "text.badge.plus", color: .orange)
+      }.piliCompactRowInsets()
+
+      NavigationLink { DeferredPage { DownloadsView() } } label: {
+        SettingsRowLabel(title: "离线缓存", symbol: "arrow.down.circle.fill", color: .purple)
+      }.piliCompactRowInsets()
+
+      NavigationLink { DeferredPage { ListenView() } } label: {
+        SettingsRowLabel(title: "听视频", symbol: "headphones", color: .pink)
+      }.piliCompactRowInsets()
+
+      NavigationLink {
+        DeferredPage {
+          if let uid = accounts.state.active { Subscriptions(uid: uid) }
+          else { QRLoginView() }
+        }
+      } label: {
+        SettingsRowLabel(title: "我的订阅", symbol: "bag.fill", color: .orange)
+      }.piliCompactRowInsets()
+
+      NavigationLink { DeferredPage { ThemeDecoratePage() } } label: {
+        SettingsRowLabel(title: "主题装扮", symbol: "tshirt.fill", color: .purple)
+      }.piliCompactRowInsets()
+    }
+  }
+
+  /// Official 轻哩 Group 2: 账号管理 / 切换账号 / 设置
+  private var managementLinks: some View {
+    Section {
+      NavigationLink {
+        DeferredPage { AccountManagementView(onRefresh: { Task { await refresh() } }) }
+      } label: {
+        SettingsRowLabel(title: "账号管理", symbol: "person.crop.circle.fill", color: .blue)
+      }.piliCompactRowInsets()
+
+      NavigationLink {
+        DeferredPage { SettingsAccountActions() }
+      } label: {
+        HStack {
+          SettingsRowLabel(title: "切换账号", symbol: "person.2.fill", color: .indigo)
+          Spacer(minLength: 8)
+          let count = accounts.state.accounts.count
+          if count > 0 {
+            Text("\(count) 个账号").font(.subheadline).foregroundStyle(.secondary).monospacedDigit()
+          }
+        }
+      }.piliCompactRowInsets()
+
       NavigationLink { DeferredPage { SettingsView() } } label: {
-        SettingsRowLabel(title: "应用设置", symbol: "gearshape.fill", color: .gray)
+        SettingsRowLabel(title: "设置", symbol: "gearshape.fill", color: .gray)
       }.piliCompactRowInsets()
     }
   }

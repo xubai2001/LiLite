@@ -106,22 +106,49 @@ private struct PullMarker: UIViewRepresentable {
     private static let owners = NSMapTable<UIScrollView, Marker>.weakToWeakObjects()
     private static let mounted = NSHashTable<Marker>.weakObjects()
     var repeated: (() -> Void)?
-    static func repeatTab(on scroll:UIScrollView) -> Bool {
+    private func isVisibleInWindow() -> Bool {
+      guard window != nil, bounds.width > 1, bounds.height > 1 else { return false }
+      var a: UIView? = self
+      while let v = a {
+        if v.isHidden || v.alpha <= 0.01 { return false }
+        a = v.superview
+      }
+      return true
+    }
+    static func repeatTab(on scroll: UIScrollView) -> Bool {
       // A reselected tab may never have been touched. Resolve its owner once here,
       // outside layout, using the scroll view already selected by the navigation shell.
       if owners.object(forKey: scroll) == nil, let window = scroll.window {
+        let scrollRect = scroll.convert(scroll.bounds, to: window)
+        var bestFallback: (marker: Marker, area: CGFloat)?
         for marker in mounted.allObjects where marker.window === window {
           guard let host = marker.host, scroll.isDescendant(of: host),
-            marker.bounds.width > 1, marker.bounds.height > 1 else { continue }
+            marker.isVisibleInWindow() else { continue }
           let center = marker.convert(CGPoint(x: marker.bounds.midX, y: marker.bounds.midY), to: window)
-          guard window.bounds.contains(center),
+          if window.bounds.contains(center),
             scroll.bounds.contains(scroll.convert(center, from: window)),
-            let hit = window.hitTest(center, with: nil), hit.isDescendant(of: scroll) else { continue }
-          marker.attach(hit)
+            let hit = window.hitTest(center, with: nil), hit.isDescendant(of: scroll) {
+            marker.attach(hit)
+            if owners.object(forKey: scroll) != nil { break }
+          }
+          // Fallback when a floating header/overlay covers the exact midpoint of the scroll view.
+          let markerRect = marker.convert(marker.bounds, to: window)
+          let overlap = scrollRect.intersection(markerRect)
+          if !overlap.isNull, overlap.width >= scrollRect.width * 0.5, overlap.height >= 40 {
+            let area = overlap.width * overlap.height
+            if bestFallback == nil || area > bestFallback!.area {
+              bestFallback = (marker, area)
+            }
+          }
+        }
+        if owners.object(forKey: scroll) == nil, let fallback = bestFallback?.marker {
+          fallback.attach(scroll)
         }
       }
-      guard let m=owners.object(forKey:scroll), m.window != nil, m.scroll === scroll, let f=m.repeated else { return false }
-      f(); return true
+      guard let m = owners.object(forKey: scroll), m.window != nil, m.scroll === scroll,
+        let f = m.repeated else { return false }
+      f()
+      return true
     }
     private let watch = Watch()
     private weak var host: UIView?, scroll: UIScrollView?

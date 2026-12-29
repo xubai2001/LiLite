@@ -1,12 +1,27 @@
 import Foundation
 import SwiftUI
 
+/// High-frequency SSE streaming buffer observed ONLY by the active streaming assistant bubble,
+/// avoiding whole-conversation array mutations and full LazyVStack diffs on every LLM token.
+@MainActor final class AgentStreamBuffer: ObservableObject {
+  @Published var messageID: UUID?
+  @Published var text = ""
+  @Published var reasoning = ""
+
+  func clear() {
+    if messageID != nil { messageID = nil }
+    if !text.isEmpty { text = "" }
+    if !reasoning.isEmpty { reasoning = "" }
+  }
+}
+
 /// Drives multi-step Agent reasoning, streaming text/thinking deltas, tool execution,
 /// Dry-Run approval/undo, and automatic persistence via `AgentSessionStore`.
 @MainActor final class AgentRunner: ObservableObject {
   @Published var conversation: AgentConversation
   @Published private(set) var isRunning = false
   @Published var statusNote: String?
+  let streamBuffer = AgentStreamBuffer()
 
   private var activeTask: Task<Void, Never>?
   private var accountID: String?
@@ -60,9 +75,27 @@ import SwiftUI
     conversation = target
   }
 
+  private func commitStreamBuffer(for id: UUID) {
+    guard streamBuffer.messageID == id else { return }
+    if let idx = conversation.messages.firstIndex(where: { $0.id == id }) {
+      if !streamBuffer.text.isEmpty {
+        conversation.messages[idx].text = streamBuffer.text
+      }
+      if !streamBuffer.reasoning.isEmpty {
+        conversation.messages[idx].reasoning = streamBuffer.reasoning
+      }
+    }
+    streamBuffer.clear()
+  }
+
   func stop() {
     activeTask?.cancel()
     activeTask = nil
+    if let activeID = streamBuffer.messageID {
+      commitStreamBuffer(for: activeID)
+    } else {
+      streamBuffer.clear()
+    }
     if isRunning {
       isRunning = false
       statusNote = nil
@@ -91,6 +124,11 @@ import SwiftUI
     activeTask = Task { [weak self] in
       guard let self else { return }
       defer {
+        if let activeID = self.streamBuffer.messageID {
+          self.commitStreamBuffer(for: activeID)
+        } else {
+          self.streamBuffer.clear()
+        }
         self.isRunning = false
         self.statusNote = nil
         self.activeTask = nil
@@ -146,15 +184,36 @@ import SwiftUI
     var wireHistory = buildWireHistory(excluding: assistantID)
 
     @MainActor final class RoundAccumulator {
+      var text: String
+      var reasoning: String
       var insertedTextSeparator = false
       var insertedReasoningSeparator = false
+      var lastFlush: TimeInterval = 0
+      var pendingFlush: Task<Void, Never>?
+
+      init(text: String, reasoning: String) {
+        self.text = text
+        self.reasoning = reasoning
+      }
+
+      func cancelPending() {
+        pendingFlush?.cancel()
+        pendingFlush = nil
+      }
     }
 
     for round in 0..<maxRounds {
       if Task.isCancelled { return }
       statusNote = round == 0 ? "正在思考…" : "正在整理工具结果（第 \(round + 1) 步）…"
 
-      let acc = RoundAccumulator()
+      let baseIdx = conversation.messages.firstIndex(where: { $0.id == assistantID })
+      let acc = RoundAccumulator(
+        text: baseIdx.map { conversation.messages[$0].text } ?? "",
+        reasoning: baseIdx.flatMap { conversation.messages[$0].reasoning } ?? ""
+      )
+      streamBuffer.messageID = assistantID
+      streamBuffer.text = acc.text
+      streamBuffer.reasoning = acc.reasoning
 
       do {
         let completion = try await AgentLLMClient.shared.stream(
@@ -165,34 +224,54 @@ import SwiftUI
           tools: tools
         ) { [weak self] event in
           await MainActor.run {
-            guard let self, let idx = self.conversation.messages.firstIndex(where: { $0.id == assistantID }) else {
-              return
-            }
+            guard let self else { return }
             switch event {
             case .textDelta(let chunk):
               if !acc.insertedTextSeparator {
                 acc.insertedTextSeparator = true
-                if !self.conversation.messages[idx].text.isEmpty
-                  && !self.conversation.messages[idx].text.hasSuffix("\n")
-                {
-                  self.conversation.messages[idx].text += "\n"
+                if !acc.text.isEmpty && !acc.text.hasSuffix("\n") {
+                  acc.text += "\n"
                 }
               }
-              self.conversation.messages[idx].text += chunk
+              acc.text += chunk
             case .reasoningDelta(let chunk):
               if !acc.insertedReasoningSeparator {
                 acc.insertedReasoningSeparator = true
-                let prev = self.conversation.messages[idx].reasoning ?? ""
-                if !prev.isEmpty && !prev.hasSuffix("\n") {
-                  self.conversation.messages[idx].reasoning = prev + "\n"
+                if !acc.reasoning.isEmpty && !acc.reasoning.hasSuffix("\n") {
+                  acc.reasoning += "\n"
                 }
               }
-              self.conversation.messages[idx].reasoning = (self.conversation.messages[idx].reasoning ?? "") + chunk
+              acc.reasoning += chunk
             case .completed:
-              break
+              acc.cancelPending()
+              self.streamBuffer.text = acc.text
+              self.streamBuffer.reasoning = acc.reasoning
+              return
+            }
+
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - acc.lastFlush >= 0.04 {
+              acc.lastFlush = now
+              acc.cancelPending()
+              self.streamBuffer.text = acc.text
+              self.streamBuffer.reasoning = acc.reasoning
+            } else if acc.pendingFlush == nil {
+              acc.pendingFlush = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(40))
+                guard !Task.isCancelled, let self else { return }
+                acc.pendingFlush = nil
+                acc.lastFlush = ProcessInfo.processInfo.systemUptime
+                self.streamBuffer.text = acc.text
+                self.streamBuffer.reasoning = acc.reasoning
+              }
             }
           }
         }
+
+        acc.cancelPending()
+        streamBuffer.text = acc.text
+        streamBuffer.reasoning = acc.reasoning
+        commitStreamBuffer(for: assistantID)
 
         if Task.isCancelled { return }
 

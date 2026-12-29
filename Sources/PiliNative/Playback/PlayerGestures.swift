@@ -37,7 +37,6 @@ struct FilePlayerGestures:View{
 private struct GestureCanvas:View{
   let model:GestureMedia,inspector:BulletInspector?,enterTheater:(()->Void)?,fullscreen:Bool
   @AppStorage("dm.tap") private var inspectBullets=true
-  @Environment(\.scenePhase) private var scene
   @Environment(\.viewportTouch) private var viewportTouch
   @AppStorage("theater.swipe") private var screenSwipe = true
   @AppStorage("theater.reverseSwipe") private var reverseSwipe = false
@@ -245,9 +244,7 @@ private struct GestureCanvas:View{
           cancel()
         }
       }
-      .onChange(of:scene){_,state in if state != .active{cancel()}}
       .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in cancel() }
-      .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in cancel() }
       .onReceive(model.player.itemPublisher.dropFirst()){_ in cancel()}
       // The volume buttons, while the player keeps the system's HUD away: its own level, briefly.
       .onReceive(SystemVolume.shared.external) { value in
@@ -264,22 +261,22 @@ private struct GestureCanvas:View{
   }
   private func cancel(){
     detents.finish()
-    level = nil
+    if level != nil { level = nil }
     levelTracker = nil
     levelFade?.cancel()
     switchedScreen = false
-    viewportTouch?.pinching = false
-    viewportTouch?.ignorePanBefore = 0
-    viewportTouch?.horizontalSeek = nil
+    if viewportTouch?.pinching == true { viewportTouch?.pinching = false }
+    if let vt = viewportTouch, vt.ignorePanBefore != 0 { vt.ignorePanBefore = 0 }
+    if viewportTouch?.horizontalSeek != nil { viewportTouch?.horizontalSeek = nil }
     clear?.cancel()
     burstEnd?.cancel()
     echoEnd?.cancel()
-    echo = nil
-    burst = 0
+    if echo != nil { echo = nil }
+    if burst != 0 { burst = 0 }
     start = nil
     axis = nil
-    scrub = nil
-    feedback = nil
+    if scrub != nil { scrub = nil }
+    if feedback != nil { feedback = nil }
     endBoost()
   }
   private func accumulate(_ delta: Double) {

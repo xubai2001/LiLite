@@ -3,8 +3,19 @@ import SwiftUI
 enum HomeCardStyle {
   /// Off by default: like the official client every recommendation is a double-column card.
   static let featuredKey = "feed.featuredFirst"
+  static let singleColumnKey = "feed.singleColumn"
+  static let borderlessKey = "feed.borderlessCard"
+  static let coverAspectKey = "feed.coverAspect"
+  static let showDateKey = "feed.showDate"
   /// The official home card's cover is 4:3, cropped from the 16:9 artwork.
   static let coverAspect: CGFloat = 4 / 3
+  static func aspectRatio(for raw: String) -> CGFloat {
+    switch raw {
+    case "16:9": return 16 / 9
+    case "16:10": return 16 / 10
+    default: return 4 / 3
+    }
+  }
   static let radius: CGFloat = NativeGlass.thumbRadius
   /// Grid spacing between official cards: tight, so the covers carry the page.
   static let gap: Double = 8
@@ -22,14 +33,54 @@ enum HomeCardStyle {
   }
 }
 
+/// Home card display options read once near the feed root so scrolling cards do not each subscribe
+/// to multiple `UserDefaults` keys.
+struct HomeCardDisplay: Equatable {
+  var borderless = false
+  var coverAspectRaw = "4:3"
+  var showDate = false
+  var aspect: CGFloat { HomeCardStyle.aspectRatio(for: coverAspectRaw) }
+  static var stored: HomeCardDisplay {
+    let d = UserDefaults.standard
+    return HomeCardDisplay(
+      borderless: d.bool(forKey: HomeCardStyle.borderlessKey),
+      coverAspectRaw: d.string(forKey: HomeCardStyle.coverAspectKey) ?? "4:3",
+      showDate: d.bool(forKey: HomeCardStyle.showDateKey)
+    )
+  }
+}
+private struct HomeCardDisplayKey: EnvironmentKey { static let defaultValue: HomeCardDisplay? = nil }
+extension EnvironmentValues {
+  var homeCardDisplay: HomeCardDisplay? {
+    get { self[HomeCardDisplayKey.self] }
+    set { self[HomeCardDisplayKey.self] = newValue }
+  }
+}
+struct HomeCardDisplaySource: ViewModifier {
+  @AppStorage(HomeCardStyle.borderlessKey) private var borderless = false
+  @AppStorage(HomeCardStyle.coverAspectKey) private var coverAspectRaw = "4:3"
+  @AppStorage(HomeCardStyle.showDateKey) private var showDate = false
+  func body(content: Content) -> some View {
+    content.environment(
+      \.homeCardDisplay,
+      HomeCardDisplay(borderless: borderless, coverAspectRaw: coverAspectRaw, showDate: showDate)
+    )
+  }
+}
+
 /// The official client's home card: a cover with play and danmaku counts and the duration over a
 /// shade, a two-line title, then a reason badge, a followed mark or the uploader. The trailing
 /// "more" button is laid over the card by its owner, so this view leaves room for it.
 struct HomeVideoCard: View {
   let video: Video
+  @Environment(\.homeCardDisplay) private var envDisplay
+
+  private var display: HomeCardDisplay { envDisplay ?? .stored }
+
   var body: some View {
+    let style = display
     VStack(alignment: .leading, spacing: 0) {
-      Color.clear.aspectRatio(HomeCardStyle.coverAspect, contentMode: .fit)
+      Color.clear.aspectRatio(style.aspect, contentMode: .fit)
         .overlay {
           SiteThumbnail(url: video.cover) { img in
             img.resizable().scaledToFill()
@@ -38,17 +89,23 @@ struct HomeVideoCard: View {
           }
         }
         .overlay(alignment: .bottom) { stats }
-        .clipped()
+        .clipShape(
+          RoundedRectangle(
+            cornerRadius: style.borderless ? HomeCardStyle.radius : 0,
+            style: .continuous)
+        )
         .cardZoomCover(radius: HomeCardStyle.radius)
       VStack(alignment: .leading, spacing: 6) {
         Text(video.title).font(.subheadline).foregroundStyle(.primary)
           .lineLimit(2, reservesSpace: true).multilineTextAlignment(.leading)
-        footer.font(.caption).frame(height: 20, alignment: .leading)
+        footer(showDate: style.showDate).font(.caption).frame(height: 20, alignment: .leading)
           .padding(.trailing, 26)
       }
-      .padding(.horizontal, 8).padding(.top, 7).padding(.bottom, 7)
+      .padding(.horizontal, style.borderless ? 2 : 8)
+      .padding(.top, 7)
+      .padding(.bottom, style.borderless ? 4 : 7)
     }
-    .background(Color(uiColor: .secondarySystemGroupedBackground))
+    .background(style.borderless ? Color.clear : Color(uiColor: .secondarySystemGroupedBackground))
     .clipShape(RoundedRectangle(cornerRadius: HomeCardStyle.radius, style: .continuous))
     .contentShape(RoundedRectangle(cornerRadius: HomeCardStyle.radius, style: .continuous))
   }
@@ -75,13 +132,22 @@ struct HomeVideoCard: View {
     .background(
       LinearGradient(colors: [.clear, .black.opacity(0.55)], startPoint: .top, endPoint: .bottom))
   }
-  @ViewBuilder private var footer: some View {
+  @ViewBuilder private func footer(showDate: Bool) -> some View {
     let name = video.owner?.name.flatMap { $0.isEmpty ? nil : $0 }
+    let dateText = showDate ? MediaStats.published(video.pubdate) : nil
+    let authorLine: String? = {
+      switch (name, dateText) {
+      case let (n?, d?): return "\(n) · \(d)"
+      case let (n?, nil): return n
+      case let (nil, d?): return d
+      case (nil, nil): return nil
+      }
+    }()
     if video.is_followed == 1 {
       HStack(spacing: 3) {
         Image(systemName: "checkmark.circle.fill")
         Text("已关注")
-        if let name { Text(name).foregroundStyle(.secondary) }
+        if let authorLine { Text(authorLine).foregroundStyle(.secondary) }
       }.foregroundStyle(HomeCardStyle.accent).lineLimit(1)
     } else if let reason = video.recommendationReason, !reason.isEmpty {
       // Like the original card: the reason badge, then the uploader in what room is left.
@@ -90,14 +156,16 @@ struct HomeVideoCard: View {
           .padding(.horizontal, 5).padding(.vertical, 2)
           .background(
             HomeCardStyle.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-        if let name { Text(name).lineLimit(1).foregroundStyle(.secondary) }
+        if let authorLine { Text(authorLine).lineLimit(1).foregroundStyle(.secondary) }
       }
-    } else if let name {
+    } else if let authorLine {
       HStack(spacing: 4) {
-        Text("UP").font(.system(size: 8, weight: .bold))
-          .padding(.horizontal, 2).padding(.vertical, 1)
-          .overlay(RoundedRectangle(cornerRadius: 3, style: .continuous).stroke(lineWidth: 1))
-        Text(name).lineLimit(1)
+        if name != nil {
+          Text("UP").font(.system(size: 8, weight: .bold))
+            .padding(.horizontal, 2).padding(.vertical, 1)
+            .overlay(RoundedRectangle(cornerRadius: 3, style: .continuous).stroke(lineWidth: 1))
+        }
+        Text(authorLine).lineLimit(1)
       }.foregroundStyle(.secondary)
     }
   }

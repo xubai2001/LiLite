@@ -10,38 +10,194 @@ extension Color {
 }
 struct SponsorSettings: View {
   @AppStorage("sponsor.enabled") private var enabled = false
-  @AppStorage("sponsor.server") private var server = SponsorAPIRequest.defaultServer
+  @AppStorage(SponsorNodeMonitor.autoFailoverKey) private var autoFailover = true
+  @ObservedObject private var monitor = SponsorNodeMonitor.shared
   @State private var rules = SponsorRules.current().padded()
-  @State private var address = ""
   @State private var identity = ""
   @State private var result: String?
-  @State private var status: Bool?
   @State private var contribution: String?
+  @State private var showingAddNode = false
+  @State private var newNodeURL = ""
+  @State private var newNodeName = ""
+  @State private var newNodeRegion = ""
+  @State private var addNodeError: String?
   @Environment(\.dismiss) private var dismiss
   private static let modeNames = ["总是跳过", "跳过一次", "手动跳过", "仅显示", "禁用"]
+
   var body: some View {
     Form {
       Section {
-        SettingToggle(title: "使用空降助手", symbol: "airplane.departure", color: .green, isOn: $enabled)
+        SettingToggle(title: "使用空降助手", symbol: "airplane.departure", color: .purple, isOn: $enabled)
           .settingAnchor("SponsorSettings/使用空降助手")
         if enabled {
-          Button { Task { await check() } } label: {
+          NavigationLink {
+            DeferredPage { SponsorStatusView() }
+          } label: {
             HStack {
-              SettingsRowLabel(title: "服务器状态", symbol: "server.rack", color: .gray)
-              Spacer()
-              switch status {
-              case nil: ProgressView()
-              case true?: Label("正常", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-              case false?: Label("不可用", systemImage: "xmark.circle.fill").foregroundStyle(.red)
+              SettingsRowLabel(title: "节点可用性状态", symbol: "waveform.path.ecg", color: .green)
+              Spacer(minLength: 8)
+              if monitor.isProbingAll {
+                ProgressView().controlSize(.small)
+              } else {
+                Text(monitor.summaryText)
+                  .font(.caption.monospacedDigit())
+                  .foregroundStyle(monitor.checkedEnabledCount > 0 && monitor.operationalCount == 0 ? .red : .secondary)
               }
             }
-            .labelStyle(.titleAndIcon).font(.callout)
-          }.settingAnchor("SponsorSettings/检查连接")
+          }
+          .settingAnchor("SponsorSettings/检查连接")
+          SettingToggle(title: "失败自动跳过节点", symbol: "arrow.triangle.branch", color: .blue, isOn: $autoFailover)
+            .settingAnchor("SponsorSettings/失败自动跳过节点")
         }
       } footer: {
-        Text("基于 BilibiliSponsorBlock 社区标注，自动跳过赞助、片头片尾等片段")
+        Text("基于 BilibiliSponsorBlock 社区标注自动跳过广告与片头片尾。开启自动跳过后，首选节点超时或不可用会自动切换至下一个启用节点。")
       }
+
       if enabled {
+        Section {
+          ForEach(monitor.nodes) { node in
+            let health = monitor.health[node.url]
+            HStack(spacing: 10) {
+              Circle()
+                .fill(node.enabled ? (health?.state.color ?? Color.secondary.opacity(0.45)) : Color.secondary.opacity(0.25))
+                .frame(width: 8, height: 8)
+              VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                  Text(node.displayName)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(node.enabled ? .primary : .secondary)
+                    .lineLimit(1)
+                  if monitor.activeServerURL == node.url {
+                    Text("活跃")
+                      .font(.system(size: 10, weight: .semibold))
+                      .foregroundStyle(.green)
+                      .padding(.horizontal, 5)
+                      .padding(.vertical, 1)
+                      .background(Color.green.opacity(0.14), in: Capsule())
+                  }
+                  if !node.region.isEmpty {
+                    Text(node.region)
+                      .font(.system(size: 10, weight: .medium))
+                      .foregroundStyle(.secondary)
+                      .padding(.horizontal, 4.5)
+                      .padding(.vertical, 1)
+                      .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                  }
+                }
+                Text(node.host)
+                  .font(.caption2.monospaced())
+                  .foregroundStyle(.secondary)
+                  .lineLimit(1)
+              }
+              Spacer(minLength: 4)
+              if let ms = health?.latencyMs, health?.state != .down {
+                Text("\(ms)ms")
+                  .font(.caption2.monospacedDigit())
+                  .foregroundStyle(health?.state.color ?? .secondary)
+              } else if health?.state == .down {
+                Text("异常")
+                  .font(.caption2)
+                  .foregroundStyle(.red)
+              }
+              Toggle("", isOn: Binding(
+                get: { node.enabled },
+                set: { monitor.setEnabled($0, for: node.url) }
+              ))
+              .labelsHidden()
+            }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+              if node.isCustom {
+                Button("删除", role: .destructive) { monitor.removeNode(node.url) }
+              }
+              Button("置顶") {
+                withAnimation(.snappy(duration: 0.25)) { monitor.promoteToTop(node.url) }
+              }
+              .tint(.blue)
+            }
+            .contextMenu {
+              Button("设为首选（置顶）", systemImage: "arrow.up.to.line") {
+                withAnimation(.snappy(duration: 0.25)) { monitor.promoteToTop(node.url) }
+              }
+              Button("立即测速", systemImage: "bolt.horizontal") {
+                Task { await monitor.probeNode(node) }
+              }
+              Button("复制地址", systemImage: "doc.on.doc") {
+                UIPasteboard.general.string = node.url
+                result = "已复制节点地址"
+              }
+              if node.isCustom {
+                Divider()
+                Button("删除自定义节点", systemImage: "trash", role: .destructive) {
+                  monitor.removeNode(node.url)
+                }
+              }
+            }
+          }
+          .onMove { offsets, destination in
+            monitor.moveNodes(from: offsets, to: destination)
+          }
+
+          Button {
+            newNodeURL = ""; newNodeName = ""; newNodeRegion = ""; addNodeError = nil
+            showingAddNode = true
+          } label: {
+            SettingsRowLabel(title: "添加自定义节点", symbol: "plus.circle.fill", color: .blue)
+          }
+          .settingAnchor("SponsorSettings/服务地址")
+
+          Button {
+            TouchFeedback.light()
+            Task {
+              await monitor.syncOfficialCatalog()
+              result = monitor.lastSyncMessage
+            }
+          } label: {
+            HStack {
+              SettingsRowLabel(title: "同步官方节点列表", symbol: "arrow.triangle.2.circlepath", color: .teal)
+              Spacer()
+              if monitor.isSyncingCatalog {
+                ProgressView().controlSize(.small)
+              } else {
+                Text(monitor.catalogUpdatedAt).font(.caption).foregroundStyle(.secondary)
+              }
+            }
+          }
+          .disabled(monitor.isSyncingCatalog)
+
+          Button {
+            TouchFeedback.light()
+            withAnimation(.snappy(duration: 0.25)) { monitor.sortByLatency() }
+            result = "已按最近延迟重新排序节点"
+          } label: {
+            SettingsRowLabel(title: "按延迟自动优选排序", symbol: "arrow.up.arrow.down", color: .indigo)
+          }
+
+          Button("恢复默认节点列表") {
+            withAnimation(.snappy(duration: 0.25)) { monitor.resetDefaults() }
+            result = "已恢复内置官方与社区节点列表"
+          }
+          .settingAnchor("SponsorSettings/恢复默认地址")
+
+          if let base = try? SponsorAPI().base, let origin = PrivateServiceOrigin(.sponsor, base) {
+            NavigationLink("首选节点服务器证书") {
+              DeferredPage { PrivateTrustPanel(origin: origin).id(origin) }
+            }
+            .settingAnchor("SponsorSettings/服务器证书")
+          }
+        } header: {
+          HStack {
+            Text("节点列表（按优先级尝试）")
+            Spacer()
+            EditButton().font(.caption)
+          }
+        } footer: {
+          if let result {
+            Text(result)
+          } else {
+            Text("内置 BilibiliSponsorBlock/server_list 官方与社区镜像节点；可拖动调整优先级，或点顶部「节点可用性状态」实时测速。")
+          }
+        }
+
         Section {
           HStack {
             SettingsRowLabel(title: "最短片段时长", symbol: "timer", color: .orange)
@@ -58,7 +214,7 @@ struct SponsorSettings: View {
           Button {
             Task {
               do {
-                let r = try await SponsorAPI(address).stats()
+                let r = try await SponsorAPI().stats()
                 contribution = "提交 \(r.segmentCount) 段 · 使用 \(r.viewCount) 次 · 节省 \(r.minutesSaved.formatted(.number.precision(.fractionLength(0)))) 分钟"
               } catch { contribution = error.localizedDescription }
             }
@@ -66,13 +222,14 @@ struct SponsorSettings: View {
             VStack(alignment: .leading, spacing: 4) {
               SettingsRowLabel(title: "我的贡献", symbol: "person.crop.circle.badge.checkmark", color: .indigo)
               if let contribution {
-                Text(contribution).font(.caption).foregroundStyle(.secondary).padding(.leading, 44)
+                Text(contribution).font(.caption).foregroundStyle(.secondary).padding(.leading, 40)
               }
             }
           }.settingAnchor("SponsorSettings/我的贡献")
         } footer: {
           Text("短于此时长的片段不会被自动跳过")
         }
+
         Section {
           ForEach(Array(SponsorCategory.all.enumerated()), id: \.element.id) { i, c in
             let mode = rules.modes[i]
@@ -107,12 +264,13 @@ struct SponsorSettings: View {
           Text("点按类型可修改标记颜色")
         }
         .settingAnchor("SponsorSettings/片段行为")
+
         Section {
           SecureField("迁移贡献 ID", text: $identity).textInputAutocapitalization(.never)
             .autocorrectionDisabled()
           Button("复制本机贡献 ID") {
             do {
-              UIPasteboard.general.string = try SponsorIdentity.get(SponsorAPI(address).base)
+              UIPasteboard.general.string = try SponsorIdentity.get(SponsorAPI().base)
               result = "已复制"
             } catch { result = error.localizedDescription }
           }.settingAnchor("SponsorSettings/复制本机贡献 ID")
@@ -121,20 +279,14 @@ struct SponsorSettings: View {
         } footer: {
           Text("填入其他设备的贡献 ID 后保存，可沿用原有的贡献记录")
         }
+
         Section {
-          TextField("服务地址", text: $address).settingAnchor("SponsorSettings/服务地址").keyboardType(.URL)
-            .textInputAutocapitalization(.never).autocorrectionDisabled()
-          Button("恢复默认地址") { address = SponsorAPIRequest.defaultServer; result = nil }
-            .settingAnchor("SponsorSettings/恢复默认地址")
-          if let base = try? SponsorAPI(address).base, let origin = PrivateServiceOrigin(.sponsor,base) {
-            NavigationLink("服务器证书") { DeferredPage { PrivateTrustPanel(origin:origin).id(origin) } }.settingAnchor("SponsorSettings/服务器证书")
+          Link(destination: SponsorServerCatalog.repoURL) {
+            VStack(alignment: .leading, spacing: 2) {
+              Text("官方服务器目录 (server_list)").foregroundStyle(.primary)
+              Text("github.com/BilibiliSponsorBlock/server_list").font(.caption).foregroundStyle(.secondary)
+            }
           }
-        } header: {
-          Text("服务器地址")
-        } footer: {
-          if let result { Text(result) }
-        }
-        Section {
           Link(destination: URL(string: "https://github.com/hanydd/BilibiliSponsorBlock")!) {
             VStack(alignment: .leading, spacing: 2) {
               Text("关于空降助手").foregroundStyle(.primary)
@@ -145,30 +297,64 @@ struct SponsorSettings: View {
       }
     }
     .navigationTitle("空降助手").navigationBarTitleDisplayMode(.inline)
-    .onAppear { if address.isEmpty { address = server } }
-    .task(id: enabled) { if enabled { await check() } }
-      .toolbar {
-        Button("保存") {
-          do {
-            let api = try SponsorAPI(address)
-            try rules.validate()
-            if !identity.isEmpty {
-              try SponsorIdentity.set(identity, base: api.base)
-              identity = ""
+    .toolbar {
+      Button("保存") {
+        do {
+          let api = try SponsorAPI()
+          try rules.validate()
+          if !identity.isEmpty {
+            try SponsorIdentity.set(identity, base: api.base)
+            identity = ""
+          }
+          try rules.save()
+          dismiss()
+        } catch { result = error.localizedDescription }
+      }
+    }
+    .sheet(isPresented: $showingAddNode) {
+      NavigationStack {
+        Form {
+          Section {
+            TextField("节点地址（如 https://bsb.example.com）", text: $newNodeURL)
+              .keyboardType(.URL)
+              .textInputAutocapitalization(.never)
+              .autocorrectionDisabled()
+            TextField("备注名称（可选）", text: $newNodeName)
+            TextField("地区标签（如 CN / HK / JP，可选）", text: $newNodeRegion)
+          } footer: {
+            if let addNodeError {
+              Text(addNodeError).foregroundStyle(.red)
+            } else {
+              Text("支持 HTTP 或 HTTPS 自建节点，添加后默认置顶启用。")
             }
-            try rules.save()
-            server = address
-            dismiss()
-          } catch { result = error.localizedDescription }
+          }
+        }
+        .navigationTitle("添加自定义节点")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+          ToolbarItem(placement: .cancellationAction) {
+            Button("取消") { showingAddNode = false }
+          }
+          ToolbarItem(placement: .confirmationAction) {
+            Button("添加") {
+              do {
+                try monitor.addCustomServer(rawURL: newNodeURL, name: newNodeName, region: newNodeRegion)
+                let addedURL = SponsorServerNode.canonical(newNodeURL)
+                showingAddNode = false
+                result = "已添加节点：\(addedURL)"
+                if let node = monitor.nodes.first(where: { $0.url == addedURL }) {
+                  Task { await monitor.probeNode(node) }
+                }
+              } catch {
+                addNodeError = error.localizedDescription
+              }
+            }
+            .disabled(newNodeURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+          }
         }
       }
-  }
-  @MainActor private func check() async {
-    status = nil
-    do {
-      try await SponsorAPI(address.isEmpty ? server : address).status()
-      status = true
-    } catch { status = false; result = error.localizedDescription }
+      .presentationDetents([.medium])
+    }
   }
 }
 

@@ -126,10 +126,12 @@ func clockText(_ seconds: Double) -> String {
 
 extension RecommendationFilter {
   func allows(_ video: Video, from source: Source) -> Bool {
-    includes(
+    let size = video.expectedSize()
+    let isPortrait = video.recommendGoto == "vertical_av" || (size.height > size.width && size.width > 0)
+    return includes(
       title: video.title, zone: video.tname, seconds: video.duration, views: video.stat?.view,
       likes: video.stat?.like, followed: video.is_followed == 1, creator: video.owner?.mid,
-      source: source)
+      pubdate: video.pubdate, portrait: isPortrait, source: source)
   }
 }
 

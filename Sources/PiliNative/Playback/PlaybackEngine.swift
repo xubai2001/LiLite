@@ -17,6 +17,8 @@ enum PlaybackEngineKind: String, CaseIterable {
   var playbackDuration: Double { get }
   var playbackSize: CGSize { get }
   var playbackReady: Bool { get }
+  var hasRenderedVideoFrame: Bool { get }
+  var firstFramePublisher: AnyPublisher<Bool, Never> { get }
   var playbackBuffers: [ClosedRange<Double>] { get }
   var itemPublisher: AnyPublisher<AnyObject?, Never> { get }
   var statePublisher: AnyPublisher<Void, Never> { get }
@@ -35,9 +37,49 @@ enum PlaybackEngineKind: String, CaseIterable {
   func removeTimeObserver(_ observer: Any)
 }
 
+/// Bridges AVPlayerViewController.isReadyForDisplay to PlayerModel without coupling view signatures.
+@MainActor final class VideoFrameReadiness {
+  static let shared = VideoFrameReadiness()
+  private final class Entry {
+    weak var item: AnyObject?
+    let subject = CurrentValueSubject<Bool, Never>(false)
+  }
+  private var entries = NSMapTable<AnyObject, Entry>.weakToStrongObjects()
+  private func entry(for player: AnyObject) -> Entry {
+    if let existing = entries.object(forKey: player) { return existing }
+    let created = Entry()
+    entries.setObject(created, forKey: player)
+    return created
+  }
+  func isReady(for player: AnyObject, item: AnyObject?) -> Bool {
+    guard let item, let e = entries.object(forKey: player), e.item === item else { return false }
+    return e.subject.value
+  }
+  func publisher(for player: AnyObject) -> AnyPublisher<Bool, Never> {
+    entry(for: player).subject.eraseToAnyPublisher()
+  }
+  func update(ready: Bool, for player: AnyObject?, item: AnyObject?) {
+    guard let player else { return }
+    let e = entry(for: player)
+    if let item {
+      let sameItem = e.item === item
+      e.item = item
+      let next = ready && item != nil
+      if !sameItem || e.subject.value != next {
+        e.subject.send(next)
+      }
+    } else if e.item != nil || e.subject.value {
+      e.item = nil
+      e.subject.send(false)
+    }
+  }
+}
+
 extension PlaybackEngine {
   var supportsSystemVideo: Bool { engineKind == .avplayer }
   var nativePlayer: AVPlayer? { self as? AVPlayer }
+  var hasRenderedVideoFrame: Bool { false }
+  var firstFramePublisher: AnyPublisher<Bool, Never> { Just(false).eraseToAnyPublisher() }
   func seek(to time: CMTime) {
     seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
   }
@@ -59,6 +101,8 @@ extension AVPlayer: PlaybackEngine {
   var playbackDuration: Double { currentItem?.duration.seconds ?? 0 }
   var playbackSize: CGSize { currentItem?.presentationSize ?? .zero }
   var playbackReady: Bool { currentItem?.status == .readyToPlay }
+  var hasRenderedVideoFrame: Bool { VideoFrameReadiness.shared.isReady(for: self, item: currentItem) }
+  var firstFramePublisher: AnyPublisher<Bool, Never> { VideoFrameReadiness.shared.publisher(for: self) }
   var playbackBuffers: [ClosedRange<Double>] {
     (currentItem?.loadedTimeRanges ?? []).compactMap {
       let range = $0.timeRangeValue

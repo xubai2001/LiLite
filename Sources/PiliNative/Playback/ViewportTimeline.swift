@@ -93,8 +93,29 @@ import SwiftUI
   }
 }
 
-@MainActor final class ViewportTouch: ObservableObject {
+/// High-frequency scrub & horizontal-swipe target isolated from `Theater` so dragging the
+/// progress bar or swiping across the picture never re-evaluates the 1000-line player hierarchy.
+@MainActor final class ViewportScrubState: ObservableObject {
+  @Published var scrub: Double?
   @Published var horizontalSeek: Double?
+}
+
+@MainActor final class ViewportTouch: ObservableObject {
+  let scrubState = ViewportScrubState()
+  /// Publishes ONLY on start/end of a horizontal seek (2 notifications per gesture instead of 120/s).
+  @Published private(set) var isHorizontalSeeking = false
+  var horizontalSeek: Double? {
+    get { scrubState.horizontalSeek }
+    set {
+      if scrubState.horizontalSeek != newValue {
+        scrubState.horizontalSeek = newValue
+      }
+      let active = newValue != nil
+      if isHorizontalSeeking != active {
+        isHorizontalSeeking = active
+      }
+    }
+  }
   var pinching = false, ignorePanBefore = 0.0
   var lastBulletTap = -Double.infinity
   /// Brings the viewport's controls up (and restarts their timer); set by the viewport.
@@ -112,14 +133,13 @@ extension EnvironmentValues {
 struct ViewportSeekBar: View {
   let clock: ViewportClock
   @ObservedObject var readout: ViewportReadout
+  @ObservedObject var scrubState: ViewportScrubState
   let seek: (Double) -> Void, editing: (Bool) -> Void
   let compact: Bool
-  var external: Double?
   var marks: AnyView? = nil
   var timeline:TimelineState?=nil
-  /// The time being dragged to (nil when let go), for a time readout beside the bar; with it the
-  /// bar leaves out its own bubble.
-  var scrubbed: ((Double?) -> Void)? = nil
+  /// When true, writes drag position into `scrubState.scrub` for sibling readouts and omits the inline pill.
+  var publishesScrub = false
   @AppStorage("player.seekPreview") private var previews=true
   @State private var drag: Double?
   @State private var detents = SlideDetents()
@@ -127,13 +147,13 @@ struct ViewportSeekBar: View {
   @State private var origin: Double?
   @Environment(\.scenePhase) private var scenePhase
   @GestureState private var dragging = false
-  private var time: Double { drag ?? external ?? readout.seconds }
+  private var time: Double { drag ?? scrubState.horizontalSeek ?? readout.seconds }
   private func cancelDrag() {
     guard drag != nil || origin != nil else { return }
     drag = nil
     origin = nil
     detents.finish()
-    scrubbed?(nil)
+    if publishesScrub && scrubState.scrub != nil { scrubState.scrub = nil }
     editing(false)
   }
   var body: some View {
@@ -168,7 +188,7 @@ struct ViewportSeekBar: View {
           ShotPreview(state:timeline,seconds:drag).frame(width:min(128,w),height:72)
             .position(x:min(max(min(64,w/2),fraction*w),max(w/2,w-64)),y:center-56)
         }
-        if let drag, scrubbed == nil {
+        if let drag, !publishesScrub {
           Text(clockText(drag)).font(.caption.monospacedDigit()).foregroundStyle(.white).padding(3)
             .background(.black.opacity(0.8), in: Capsule())
             .position(x: min(max(20, w - 24), max(24, fraction * w)), y: center - 17)
@@ -197,13 +217,13 @@ struct ViewportSeekBar: View {
               let f = min(1, max(0, v.location.x / w))
               drag = f * clock.duration
               detents.move(f, origin: origin)
-              scrubbed?(drag)
+              if publishesScrub { scrubState.scrub = drag }
             }.onEnded { v in
               if clock.duration > 0 { seek(min(1, max(0, v.location.x / w)) * clock.duration) }
               drag = nil
               origin = nil
               detents.finish()
-              scrubbed?(nil)
+              if publishesScrub && scrubState.scrub != nil { scrubState.scrub = nil }
               editing(false)
             })
     }.frame(height: compact ? 20 : 30)
@@ -225,11 +245,10 @@ struct ViewportSeekBar: View {
 /// The original portrait player's time after its bar: "00:01/00:45", minutes always two digits.
 struct CompactClock: View {
   @ObservedObject var readout: ViewportReadout
-  /// A time being dragged to, shown instead of the playing time.
-  let time: Double?
+  @ObservedObject var scrubState: ViewportScrubState
   let duration: Double
   var body: some View {
-    Text(Self.text(time ?? readout.seconds) + "/" + Self.text(duration))
+    Text(Self.text(scrubState.scrub ?? scrubState.horizontalSeek ?? readout.seconds) + "/" + Self.text(duration))
       .font(.system(size: 12, weight: .medium).monospacedDigit())
       .foregroundStyle(.white).lineLimit(1).fixedSize()
       .shadow(color: .black.opacity(0.3), radius: 2, y: 1)

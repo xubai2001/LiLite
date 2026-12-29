@@ -17,25 +17,36 @@ struct NavScrollAttachment: UIViewRepresentable {
     return false
   }
   @MainActor static func primaryScroll(in root: UIView) -> UIScrollView? {
-    var best: UIScrollView?
-    var area: CGFloat = 0
+    var bestWide: UIScrollView?
+    var wideArea: CGFloat = 0
+    var bestAny: UIScrollView?
+    var anyArea: CGFloat = 0
     let fullArea = root.bounds.width * root.bounds.height
+    let wideMinWidth = root.bounds.width * 0.45
     func visit(_ view: UIView) {
-      guard area < fullArea, !view.isHidden, view.alpha > 0.01, view.window != nil else { return }
+      guard wideArea < fullArea, !view.isHidden, view.alpha > 0.01, view.window != nil else { return }
       if let s = view as? UIScrollView, s.isScrollEnabled,
         s.contentSize.width <= s.bounds.width + 2,
         s.alwaysBounceVertical || s.refreshControl != nil || s.contentSize.height > s.bounds.height
       {
         let r = root.bounds.intersection(s.convert(s.bounds, to: root))
-        if !r.isNull, r.width * r.height > area,visible(s,in:root) {
-          best = s
-          area = r.width * r.height
+        if !r.isNull, visible(s, in: root) {
+          let a = r.width * r.height
+          if r.width >= wideMinWidth {
+            if a > wideArea {
+              bestWide = s
+              wideArea = a
+            }
+          } else if a > anyArea {
+            bestAny = s
+            anyArea = a
+          }
         }
       }
       for child in view.subviews { visit(child) }
     }
     visit(root)
-    return best
+    return bestWide ?? bestAny
   }
   var onTabBar: ((UITabBarController) -> Void)? = nil
   let change: (CGFloat, Bool, UIScrollView) -> Void
@@ -124,14 +135,17 @@ struct NavScrollAttachment: UIViewRepresentable {
             .bounds.height + 1,
           sv.contentSize.width <= sv.bounds.width + 2
         {
+          // Ignore narrow side rails (e.g. 动态 UP 主 rail) so they never hijack top-refresh or dock collapse.
+          if let host, sv.bounds.width < host.bounds.width * 0.5 {
+            if item === host { break }
+            v = item.superview
+            continue
+          }
           scroll?.panGestureRecognizer.removeTarget(self, action: #selector(moved(_:)))
           scroll = sv
           previous = 0
           sv.panGestureRecognizer.addTarget(self, action: #selector(moved(_:)))
-          // Only a page-wide list, not a side column (the 动态 UP 主 rail).
-          if let owner, let host, sv.bounds.width >= host.bounds.width * 0.5,
-            owner.contentScrollView(for: .bottom) !== sv
-          {
+          if let owner, owner.contentScrollView(for: .bottom) !== sv {
             owner.setContentScrollView(sv, for: .bottom)
           }
           return

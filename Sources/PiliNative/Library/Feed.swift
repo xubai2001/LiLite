@@ -436,11 +436,37 @@ private struct HomeBellItem: View {
 /// The home header's frosted glass, as Coolapk's: the feed shows blurred beneath it, lightly
 /// tinted so the search and the channels stay legible, with a hairline at its foot.
 private struct FeedHeaderShade: View {
+  @AppStorage("ui.topBarGradientBlur") private var gradientBlur = false
   var body: some View {
-    Rectangle().fill(.ultraThinMaterial)
-      .overlay { Color(uiColor: .systemGroupedBackground).opacity(0.4) }
-      .overlay(alignment: .bottom) { Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 0.5) }
-      .allowsHitTesting(false)
+    if gradientBlur {
+      Rectangle().fill(.ultraThinMaterial)
+        .overlay {
+          LinearGradient(
+            colors: [
+              Color(uiColor: .systemGroupedBackground).opacity(0.72),
+              Color(uiColor: .systemGroupedBackground).opacity(0.28),
+              Color(uiColor: .systemGroupedBackground).opacity(0.0),
+            ],
+            startPoint: .top, endPoint: .bottom)
+        }
+        .mask {
+          LinearGradient(
+            stops: [
+              .init(color: .black, location: 0),
+              .init(color: .black.opacity(0.95), location: 0.62),
+              .init(color: .black.opacity(0.45), location: 0.88),
+              .init(color: .clear, location: 1.0),
+            ],
+            startPoint: .top, endPoint: .bottom)
+        }
+        .padding(.bottom, -14)
+        .allowsHitTesting(false)
+    } else {
+      Rectangle().fill(.ultraThinMaterial)
+        .overlay { Color(uiColor: .systemGroupedBackground).opacity(0.4) }
+        .overlay(alignment: .bottom) { Rectangle().fill(Color.primary.opacity(0.07)).frame(height: 0.5) }
+        .allowsHitTesting(false)
+    }
   }
 }
 
@@ -750,6 +776,7 @@ private struct VideoShelf: View, Equatable {
       // The first page fades in over the spinner (later pages just append).
       .animation(.easeOut(duration: 0.25), value: videos.isEmpty)
     }
+    .modifier(HomeCardDisplaySource())
     .environment(\.homeFeedBottomClearance, 0)
     .piliOnScrollGeometryChange(for: Bool.self) { nearEnd($0) } action: { _, near in
       autoPage(nearEnd: near)

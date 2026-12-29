@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import CLiveRemux
 import SwiftUI
 
@@ -55,6 +56,7 @@ private struct ScriptPlane: UIViewRepresentable {
     private var doc: SubtitleSession.Script?, scriptID = "", gravity = "fit", epoch = UUID(),
       pending = false
     private var display: CADisplayLink?, last: Request?
+    private var stateWatch: AnyCancellable?, itemWatch: AnyCancellable?
     private let imageLayer = CALayer()
     private struct Request: Equatable {
       let w: Int, h: Int, sw: Int, sh: Int, ms: Int64, rect: CGRect
@@ -79,10 +81,15 @@ private struct ScriptPlane: UIViewRepresentable {
     }
     required init?(coder: NSCoder) { nil }
     func configure(_ doc: SubtitleSession.Script, player: any PlaybackEngine, gravity: String) {
-      let changed = self.player !== player || self.gravity != gravity || scriptID != doc.id
+      let playerChanged = self.player !== player
+      let changed = playerChanged || self.gravity != gravity || scriptID != doc.id
       self.player = player
       self.gravity = gravity
       self.doc = doc
+      if playerChanged {
+        stateWatch = player.statePublisher.sink { [weak self] _ in self?.wake() }
+        itemWatch = player.itemPublisher.sink { [weak self] _ in self?.wake() }
+      }
       if scriptID != doc.id {
         epoch = UUID()
         scriptID = doc.id
@@ -91,7 +98,11 @@ private struct ScriptPlane: UIViewRepresentable {
         imageLayer.contents = nil
         work.async { [weak self] in self?.engine = ASSWork(doc.data) }
       }
-      if changed { tick() }
+      if changed { wake() }
+    }
+    private func wake() {
+      display?.isPaused = false
+      tick()
     }
     override func didMoveToWindow() {
       super.didMoveToWindow()
@@ -102,16 +113,20 @@ private struct ScriptPlane: UIViewRepresentable {
         d.preferredFrameRateRange = .init(minimum: 10, maximum: 30, preferred: 30)
         d.add(to: .main, forMode: .common)
         display = d
+        tick()
       }
     }
     override func layoutSubviews() {
       super.layoutSubviews()
-      tick()
+      wake()
     }
     @objc private func tick() {
-      guard !pending, let p = player, let item = p.playbackItem, window != nil, bounds.width > 0,
+      guard !pending, let p = player, p.playbackItem != nil, window != nil, bounds.width > 0,
         bounds.height > 0
-      else { return }
+      else {
+        if player?.timeControlStatus == .paused { display?.isPaused = true }
+        return
+      }
       imageLayer.isHidden = p.isExternalPlaybackActive
       guard !imageLayer.isHidden else { return }
       if scriptID.isEmpty, let doc {
@@ -145,7 +160,11 @@ private struct ScriptPlane: UIViewRepresentable {
       let sw = valid ? Int(src.width) : w
       let sh = valid ? Int(src.height) : h
       let r = Request(w: w, h: h, sw: sw, sh: sh, ms: Int64(t * 1000), rect: rect)
-      guard r != last else { return }
+      if r == last {
+        // Stop 30Hz wakeups when video is paused and the subtitle frame for this timestamp is already drawn.
+        if p.timeControlStatus == .paused { display?.isPaused = true }
+        return
+      }
       let key = epoch
       let prior = last
       last = r
@@ -197,6 +216,8 @@ private struct ScriptPlane: UIViewRepresentable {
     }
     func close() {
       epoch = UUID()
+      stateWatch = nil
+      itemWatch = nil
       display?.invalidate()
       display = nil
       imageLayer.contents = nil

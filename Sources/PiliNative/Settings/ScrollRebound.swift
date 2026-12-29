@@ -13,20 +13,33 @@ import UIKit
   private var link: CADisplayLink?
   private var initial = CGPoint.zero, velocity = CGPoint.zero, target = CGPoint.zero
   private var activeX = false, activeY = false, began = 0.0
-  private var config = ScrollSpring(ScrollSpring.standard)!
+  private var config: ScrollSpring? = Self.loadConfig()
+  private nonisolated(unsafe) var defaultsObserver: NSObjectProtocol?
   init(host: UIView) {
     self.host = host; super.init()
     let w = Watch(target: nil, action: nil)
     w.cancelsTouchesInView = false; w.delaysTouchesBegan = false; w.delaysTouchesEnded = false
     w.owner = self; host.addGestureRecognizer(w); watch = w
+    defaultsObserver = NotificationCenter.default.addObserver(
+      forName: UserDefaults.didChangeNotification, object: UserDefaults.standard, queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated { self?.config = Self.loadConfig() }
+    }
+  }
+  deinit {
+    if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
+  }
+  private static func loadConfig() -> ScrollSpring? {
+    guard let setting = UserDefaults.standard.array(forKey: ScrollSpring.key) as? [Double],
+      setting != ScrollSpring.standard
+    else { return nil }
+    return ScrollSpring(setting)
   }
   private func touch(_ t: UITouch) {
     stop()
     scroll?.panGestureRecognizer.removeTarget(self, action: #selector(moved(_:)))
     scroll = nil
-    guard !UIAccessibility.isReduceMotionEnabled, let setting = UserDefaults.standard.array(forKey: ScrollSpring.key) as? [Double],
-      setting != ScrollSpring.standard, let s = ScrollSpring(setting) else { return }
-    config = s
+    guard !UIAccessibility.isReduceMotionEnabled, config != nil else { return }
     var next = t.view
     while let v = next, v !== host {
       if let sc = v as? UIScrollView, sc.isScrollEnabled, sc.bounces, !(sc is UITextView),
@@ -50,12 +63,16 @@ import UIKit
       guard self.activeX || self.activeY else { return }
       self.velocity = CGPoint(x: min(640, max(-640, -speed.x)), y: min(640, max(-640, -speed.y)))
       if #available(iOS 17.4, *) { sc.stopScrollingAndZooming() } else { sc.setContentOffset(p, animated: false) }
-      self.began = CACurrentMediaTime(); let link = CADisplayLink(target: self, selector: #selector(self.tick))
+      self.began = CACurrentMediaTime()
+      let link = CADisplayLink(target: self, selector: #selector(self.tick))
+      let maxHz = Float(sc.window?.screen.maximumFramesPerSecond ?? 120)
+      link.preferredFrameRateRange = CAFrameRateRange(
+        minimum: min(80, maxHz), maximum: maxHz, preferred: maxHz)
       self.link = link; link.add(to: .main, forMode: .common)
     }
   }
   @objc private func tick() {
-    guard let sc = scroll, sc.window != nil, !sc.isDragging, !sc.isTracking, !sc.isZooming, !UIAccessibility.isReduceMotionEnabled else { stop(); return }
+    guard let sc = scroll, let config, sc.window != nil, !sc.isDragging, !sc.isTracking, !sc.isZooming, !UIAccessibility.isReduceMotionEnabled else { stop(); return }
     let elapsed = CACurrentMediaTime()-began
     let a = config.state(offset: initial.x, velocity: velocity.x, after: elapsed)
     let b = config.state(offset: initial.y, velocity: velocity.y, after: elapsed)

@@ -9,7 +9,7 @@ struct UpscaleLayer: View {
   let item: AVPlayerItem, gravity: String
   @Environment(\.scenePhase) private var phase
   var body: some View {
-    if session.mode != .off && !session.nativeRange && phase == .active {
+    if session.mode != .off && !session.nativeRange && phase != .background {
       UpscaleSurface(
         player: player, item: item, session: session, mode: session.mode, gravity: gravity
       )

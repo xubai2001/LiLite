@@ -4,14 +4,14 @@ import Foundation
 #endif
 
 enum SponsorAPIRequest {
-  static let defaultServer = "https://www.bsbsb.top"
+  static let defaultServer = "https://bsb.prts.cc"
   static func make(base: URL, path: String, method: String = "GET", query: [String: String] = [:],
-    body: [String: Any]? = nil) throws -> URLRequest {
+    body: [String: Any]? = nil, timeout: TimeInterval = 12) throws -> URLRequest {
     guard SelfHostedServiceURL.parse(base.absoluteString) != nil else { throw ServiceError("空降助手地址无效") }
     var parts = URLComponents(url: base.appendingPathComponent("api").appendingPathComponent(path), resolvingAgainstBaseURL: false)!
     parts.queryItems = query.isEmpty ? nil : query.sorted { $0.key < $1.key }.map(URLQueryItem.init)
     guard let url = parts.url, SelfHostedServiceURL.sameOrigin(base, url) else { throw ServiceError("空降助手地址无效") }
-    var request = URLRequest(url: url, timeoutInterval: 12)
+    var request = URLRequest(url: url, timeoutInterval: timeout)
     request.httpMethod = method; request.httpShouldHandleCookies = false
     request.setValue("PiliNative", forHTTPHeaderField: "Origin")
     request.setValue("2.2.0.2", forHTTPHeaderField: "X-Ext-Version")

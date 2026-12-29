@@ -116,9 +116,8 @@ struct DynamicCard: View {
   @EnvironmentObject private var accounts: AccountContext
   @Environment(\.momentPageCloser) private var pageCloser
   @Environment(\.openMoment) private var openMoment
-  @AppStorage("social.dispute") private var showDispute = false
-  @AppStorage("social.interaction") private var showInteraction = true
-  @AppStorage(RecommendationRules.key) private var localRules = Data()
+  @Environment(\.socialDisplay) private var envSocialDisplay
+  private var social: SocialDisplaySettings { envSocialDisplay ?? .stored }
   @State private var hidden = false
   @State private var editing = false
   @State private var visibility: VisibilityRequest?
@@ -130,13 +129,14 @@ struct DynamicCard: View {
   @State private var issue: String?
 
   var body: some View {
-    let blocked = entry.authorID.map { RecommendationRules.read(localRules).blockedCreators.contains($0) } ?? false
+    let display = social
+    let blocked = entry.authorID.map { display.blockedCreators.contains($0) } ?? false
     if !hidden && !blocked {
       if inside {
-        content
+        content(display: display)
       } else {
         VStack(spacing: 0) {
-          content
+          content(display: display)
             .background(Color(uiColor: .systemBackground))
             .contentShape(Rectangle())
             .onTapGesture { open(cardTarget) }
@@ -150,10 +150,10 @@ struct DynamicCard: View {
 
   // MARK: Layout
 
-  private var content: some View {
+  private func content(display: SocialDisplaySettings) -> some View {
     VStack(alignment: .leading, spacing: 0) {
       header.padding(.leading, 12).padding(.trailing, 4).padding(.top, 12).padding(.bottom, 6)
-      if showDispute, let notice = entry.presentation.notice {
+      if display.showDispute, let notice = entry.presentation.notice {
         Label(notice.title, systemImage: "exclamationmark.triangle.fill")
           .font(.footnote).foregroundStyle(.secondary)
           .padding(.horizontal, 8).padding(.vertical, 6)
@@ -164,7 +164,7 @@ struct DynamicCard: View {
       main.padding(.horizontal, 12)
       if let orig = entry.originalID, orig != entry.id { forwarded(orig).padding(.bottom, 6) }
       if !inside {
-        if showInteraction && !entry.interactionLines.isEmpty { interactions }
+        if display.showInteraction && !entry.interactionLines.isEmpty { interactions }
         DynamicActionBar(entry: entry, openComments: openPanel.map { open in { open(.replies) } }, changed: changed)
       } else {
         Color.clear.frame(height: 12)

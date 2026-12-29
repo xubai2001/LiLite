@@ -144,7 +144,7 @@ struct HomeChannelTopAction: Equatable {
           }
         }
       }
-      guard depth < 12 else { return }
+      guard depth < 6 else { return }
       for sub in view.subviews { visit(sub, depth: depth + 1) }
     }
     visit(bar, depth: 0)
@@ -418,7 +418,8 @@ struct HomeChannelTopAction: Equatable {
   /// corrections never twitch it). Only the release needs a settling animation.
   func drag(_ t: MainTab, delta: CGFloat, top: Bool, scroll: UIScrollView) {
     guard t == active, visible[t] == true else { return }
-    if touched[t]?.value !== scroll { touched[t] = WeakView(scroll) }
+    let isPageWide = mounted[t]?.value.map { scroll.bounds.width >= $0.bounds.width * 0.45 } ?? true
+    if isPageWide, touched[t]?.value !== scroll { touched[t] = WeakView(scroll) }
     guard delta.isFinite else { return }
     if collapseBottom {
       if top {
@@ -477,15 +478,19 @@ struct HomeChannelTopAction: Equatable {
     }
     let scroll =
       (touched[active]?.value as? UIScrollView).flatMap {
-        NavScrollAttachment.visible($0,in:root) ? $0:nil
+        $0.bounds.width >= root.bounds.width * 0.45 && NavScrollAttachment.visible($0, in: root)
+          ? $0 : nil
       }
       ?? NavScrollAttachment.primaryScroll(in: root)
     guard let s = scroll else { return }
     let leadingY = -s.adjustedContentInset.top
-    if allowRefresh, reselect.shouldRefresh(active, atTop:s.contentOffset.y <= leadingY+1, now:ProcessInfo.processInfo.systemUptime) {
-      if !NativePullRefresh.repeatTab(on:s), let ui=s.refreshControl, !ui.isRefreshing { ui.sendActions(for:.valueChanged) }
-    }
+    let wasAtTop = s.contentOffset.y <= leadingY + 1
     s.setContentOffset(CGPoint(x: s.contentOffset.x, y: leadingY), animated: !reduce)
+    if allowRefresh, reselect.shouldRefresh(active, atTop: wasAtTop, now: ProcessInfo.processInfo.systemUptime) {
+      if !NativePullRefresh.repeatTab(on: s), let ui = s.refreshControl, !ui.isRefreshing {
+        ui.sendActions(for: .valueChanged)
+      }
+    }
     reset()
   }
 }
@@ -557,9 +562,20 @@ private struct AdaptiveTabStyle: ViewModifier {
   }
 }
 struct MainNavShell: View {
-  let layout: NavigationLayout, badge: (MainTab) -> Text?
+  let layout: NavigationLayout
   @Binding var active: MainTab
   @Binding var incoming: [MainTab: IncomingRoute]
+  @EnvironmentObject private var accounts: AccountContext
+  @EnvironmentObject private var indicators: UnreadIndicators
+  @AppStorage("badge.dynamicMode") private var dynBadge = 2
+  @AppStorage("badge.messageMode") private var msgBadge = 2
+  private func badge(_ tab: MainTab) -> Text? {
+    let m = tab == .mine
+    if !m && tab != .dynamics { return nil }
+    return UnreadTotals.label(
+      indicators.count(for: accounts.state.active, messages: m), mode: m ? msgBadge : dynBadge
+    ).map { Text(verbatim: $0) }
+  }
   @State private var chrome = NavigationChrome()
   @State private var links = IncomingLinks()
   /// 改用侧边栏 is read once: the two tab view styles are different views, so switching them
@@ -569,7 +585,7 @@ struct MainNavShell: View {
   @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
   @Environment(\.accessibilityReduceMotion) private var reduce
   enum Shortcut: Int, Identifiable {
-    case search, profile
+    case search, profile, agent
     var id: Self { self }
   }
   /// A tab change made from inside a page (the home avatar opening 我的) dissolves instead of
@@ -607,7 +623,10 @@ struct MainNavShell: View {
     .environment(\.usesSystemSearchTab, layout.tabs.contains(.search))
     .environment(\.openPersonalPage, personalPageAction)
     .onChange(of: incoming[active]?.id) { _, id in if id != nil { shortcut = nil } }
-    .onChange(of: active, initial: true) { _, value in
+    .onChange(of: active, initial: true) { old, value in
+      if old != value, UserDefaults.standard.bool(forKey: "ui.tabHaptics") {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+      }
       chrome.reselect = RootTabReselect()
       chrome.active = value
       chrome.reset()
@@ -635,6 +654,7 @@ struct MainNavShell: View {
         switch shortcut {
         case .search: SearchView(standalone: true)
         case .profile: ProfileView()
+        case .agent: NavigationStack { AgentChatView() }
         }
       }.environment(\.navChrome, nil).environment(\.owningTab, nil)
         .presentationDragIndicator(.visible)
@@ -685,7 +705,11 @@ struct MainNavShell: View {
       .environment(\.owningTab, tab)
       .environment(\.collapseHomeSearch, tab == .home && collapseSearch)
       .background {
-        NativeTabReselect(tab: tab, onTabBarController: { chrome.attach($0) }) { selected in
+        NativeTabReselect(
+          tab: tab,
+          onTabBarController: { chrome.attach($0) },
+          onLongPress: { shortcut = .agent }
+        ) { selected in
           if chrome.active == selected { chrome.top() }
         }.frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true)
       }

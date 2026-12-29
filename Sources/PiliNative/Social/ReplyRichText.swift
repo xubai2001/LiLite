@@ -25,9 +25,8 @@ extension EnvironmentValues {
 struct ReplyRichText: View {
   @Environment(\.replyOpenLink) private var openLink
   @Environment(\.piliTypeface) private var typeface
+  @Environment(\.socialDisplay) private var envSocialDisplay
   private let origin: InlineDocument, reply: Reply.Content?
-  @AppStorage("reply.wordSearch") private var wordSearch = false
-  @AppStorage(ReplyTypography.scaleKey) private var replyFontScale = 1.0
   @Environment(\.replyPlayback) private var playback
   var maxLines: Int, permitsPreview: Bool, dynamicID: String
   var textStyle: UIFont.TextStyle = .body
@@ -62,7 +61,6 @@ struct ReplyRichText: View {
     self.textStyle = textStyle
     self.useCommentScale = useCommentScale
   }
-  @AppStorage("emote.preview") private var preview = false
   @State private var expanded = false
   @State private var overflow = false
   @State private var images: [URL: UIImage] = [:]
@@ -73,24 +71,29 @@ struct ReplyRichText: View {
   }
   @State private var destination: Destination?
   @Environment(\.dynamicTypeSize) private var type
-  private var effectiveScale: Double { useCommentScale ? ReplyTypography.clamp(replyFontScale) : 1.0 }
+  private var display: SocialDisplaySettings { envSocialDisplay ?? .stored }
+  private var effectiveScale: Double { useCommentScale ? ReplyTypography.clamp(display.replyFontScale) : 1.0 }
   private var effectiveSpacing: CGFloat { lineSpacing * max(1, CGFloat(effectiveScale)) }
   var body: some View {
     let _ = type
+    let social = display
+    let wordSearch = social.wordSearch
+    let preview = social.emotePreview
     let uiFont = typeface.uiFont(textStyle, scale: effectiveScale)
     let document = reply.map {
       documentCache.document(reply: $0, wordSearch: wordSearch, duration: playback?.duration)
     } ?? origin
     let collapsed = maxLines > 0 && !expanded
+    let canSkipOverflowCheck = Self.guaranteedFits(document, maxLines: maxLines, largeText: type.isAccessibilitySize)
     if document.links.isEmpty && document.images.isEmpty && document.styles.isEmpty {
       // Most comment rows contain only prose. Let SwiftUI measure one text run, without a
       // selectable UIKit view, asynchronous overflow feedback or a sheet host in every row.
-      plain(Text(verbatim: document.text), uiFont: uiFont, collapsed: collapsed)
+      plain(Text(verbatim: document.text), uiFont: uiFont, collapsed: collapsed, skipOverflowCheck: canSkipOverflowCheck)
     } else if !(preview && permitsPreview) || document.images.isEmpty {
       // Links, styles and emotes as one SwiftUI text run: a UIKit text view per comment or
       // moment (created, filled and measured twice as each row scrolled in) dropped frames on
       // every feed. Only tapping an emote for its preview needs the text view's attachments.
-      plain(Self.text(document, images: images, font: uiFont), uiFont: uiFont, collapsed: collapsed)
+      plain(Self.text(document, images: images, font: uiFont), uiFont: uiFont, collapsed: collapsed, skipOverflowCheck: canSkipOverflowCheck)
         .environment(\.openURL, OpenURLAction { url in
           guard let target = document.target(url) else { return .discarded }
           switch target {
@@ -100,7 +103,7 @@ struct ReplyRichText: View {
           }
           return .handled
         })
-        .task(id: document.assets) { await loadImages(document.assets) }
+        .task(id: document.assets) { await loadImages(document: document, lineHeight: uiFont.lineHeight) }
         .modifier(ReplyDestinationSheet(destination: $destination, dynamicID: dynamicID))
     } else {
     VStack(alignment: .leading, spacing: 2) {
@@ -143,17 +146,35 @@ struct ReplyRichText: View {
           .buttonStyle(.plain).foregroundStyle(.tint)
           .font(Font(typeface.uiFont(.footnote, scale: effectiveScale)))
       }
-    }.task(id: document.assets) { await loadImages(document.assets) }
+    }.task(id: document.assets) { await loadImages(document: document, lineHeight: uiFont.lineHeight) }
     .modifier(ReplyDestinationSheet(destination: $destination, dynamicID: dynamicID))
     }
   }
-  private func loadImages<S: Sequence>(_ urls: S) async where S.Element == URL {
-    let wanted = Set(urls)
+  /// Conservative fast path: short single- or two-line comments without inline images cannot
+  /// overflow `maxLines`, avoiding `ViewThatFits`'s triple text measurement on ~75% of comments.
+  private static func guaranteedFits(_ document: InlineDocument, maxLines: Int, largeText: Bool) -> Bool {
+    guard maxLines > 0, !largeText, document.images.isEmpty else { return false }
+    let text = document.text
+    let charBudget = maxLines * 9
+    guard text.count <= charBudget else { return false }
+    var newlines = 0
+    for ch in text where ch == "\n" {
+      newlines += 1
+      if newlines >= maxLines { return false }
+    }
+    return true
+  }
+  private func loadImages(document: InlineDocument, lineHeight: CGFloat) async {
+    let wanted = Set(document.assets)
     let missing = wanted.filter { images[$0] == nil }
     let trimmed = images.keys.contains(where: { !wanted.contains($0) })
     guard !missing.isEmpty || trimmed else { return }
     var next = trimmed ? images.filter { wanted.contains($0.key) } : images
     if !missing.isEmpty {
+      let scaleByURL: [URL: CGFloat] = Dictionary(
+        document.images.map { ($0.image.url, lineHeight * ($0.image.size > 1 ? 1.65 : 1.05)) },
+        uniquingKeysWith: { max($0, $1) }
+      )
       await withTaskGroup(of: (URL, UIImage?).self) { group in
         for url in missing {
           group.addTask {
@@ -161,7 +182,12 @@ struct ReplyRichText: View {
           }
         }
         for await (url, img) in group {
-          if let img { next[url] = img }
+          if let img {
+            next[url] = img
+            if let targetHeight = scaleByURL[url], targetHeight > 0 {
+              _ = InlineEmote.scaled(img, url: url, height: targetHeight)
+            }
+          }
         }
       }
     }
@@ -201,12 +227,12 @@ struct ReplyRichText: View {
     }
     return Text("\(result)\(Text(AttributedString(attributed[cursor...])))")
   }
-  @ViewBuilder private func plain(_ text: Text, uiFont: UIFont, collapsed: Bool) -> some View {
+  @ViewBuilder private func plain(_ text: Text, uiFont: UIFont, collapsed: Bool, skipOverflowCheck: Bool) -> some View {
     let font = Font(uiFont)
     let run = text.font(font).lineSpacing(effectiveSpacing)
     let capped = run.lineLimit(maxLines).fixedSize(horizontal: false, vertical: true)
     VStack(alignment: .leading, spacing: 2) {
-      if expandable && collapsed {
+      if expandable && collapsed && !skipOverflowCheck {
         // A hidden capped run supplies the actual proposed height, including Dynamic Type.
         capped.hidden().accessibilityHidden(true).overlay(alignment: .topLeading) {
           ViewThatFits(in: .vertical) {

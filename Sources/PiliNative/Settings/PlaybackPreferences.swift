@@ -32,6 +32,9 @@ struct PlayerPreferenceValues: Codable {
     "theater.autoEnter", "theater.autoExit", "theater.swipe", "theater.reverseSwipe",
     "theater.lockButton", "theater.captureButton", "play.autoPiP", "caption.drag",
     "player.seekPreview", "player.trend",
+    "feed.singleColumn", "feed.borderlessCard", "feed.showDate",
+    "agent.showInProfile", "agent.longPressTabBar",
+    "ui.topBarGradientBlur", "ui.tabHaptics", "layout.cardZoomEnabled",
   ]
   static let limits: [String: ClosedRange<Double>] = [
     "player.upscale": 0...2,
@@ -283,8 +286,19 @@ struct CaptionStylePanel: View {
   @AppStorage("caption.bottom") private var b = 24.0
   @AppStorage("caption.opacity") private var opacity = 0.67
   @AppStorage("caption.weight") private var weight = 6.0
-  @AppStorage("caption.stroke") private var stroke = 2.0
+  @AppStorage("caption.stroke") private var stroke = 0.0
   @AppStorage("caption.drag") private var drag = false
+  @AppStorage("caption.textColor") private var textColorPacked = 0xffff_ffff
+  @AppStorage("caption.bgColor") private var bgColorPacked = 0xff00_0000
+
+  private static let weightLabels: [(Double, String)] = [
+    (1, "超细"), (2, "纤细"), (3, "细"), (4, "常规"), (5, "中等"),
+    (6, "半粗"), (7, "粗"), (8, "重"), (9, "黑"),
+  ]
+  private static let strokeOptions: [(Double, String)] = [
+    (0, "无"), (1, "细"), (2, "中"), (3.5, "粗"),
+  ]
+
   var body: some View {
     Form {
       Section {
@@ -302,17 +316,56 @@ struct CaptionStylePanel: View {
         MediaTextScaleControl(title: "字号", points: $normal, base: 16)
         MediaTextScaleControl(title: "全屏字号", points: $full, base: 16)
       }
-      Section("样式") {
-        SettingStepper(title: "字重", value: $weight, range: 1...9) { "\(Int($0))" }.settingAnchor("CaptionStylePanel/字重")
-        SettingStepper(title: "描边", value: $stroke, range: 0...5, step: 0.5).settingAnchor("CaptionStylePanel/描边")
-        SettingSlider(title: "背景不透明度", value: $opacity, range: 0...1).settingAnchor("CaptionStylePanel/背景不透明度")
+      Section {
+        ColorPicker(
+          "文字颜色",
+          selection: Binding(
+            get: { NightAppearance.rgb(textColorPacked) },
+            set: { if let packed = NightAppearance.pack($0) { textColorPacked = packed } }
+          ),
+          supportsOpacity: false
+        ).settingAnchor("CaptionStylePanel/文字颜色")
+        Picker("字重", selection: $weight) {
+          ForEach(Self.weightLabels, id: \.0) { value, label in
+            Text(label).tag(value)
+          }
+        }.settingAnchor("CaptionStylePanel/字重")
+        ColorPicker(
+          "背景颜色",
+          selection: Binding(
+            get: { NightAppearance.rgb(bgColorPacked) },
+            set: { if let packed = NightAppearance.pack($0) { bgColorPacked = packed } }
+          ),
+          supportsOpacity: false
+        ).settingAnchor("CaptionStylePanel/背景颜色")
+        SettingSlider(title: "背景不透明度", value: $opacity, range: 0...1)
+          .settingAnchor("CaptionStylePanel/背景不透明度")
+        Picker("描边", selection: Binding(
+          get: {
+            Self.strokeOptions.min(by: { abs($0.0 - stroke) < abs($1.0 - stroke) })?.0 ?? 0
+          },
+          set: { stroke = $0 }
+        )) {
+          ForEach(Self.strokeOptions, id: \.0) { value, label in
+            Text(label).tag(value)
+          }
+        }.settingAnchor("CaptionStylePanel/描边")
+      } header: {
+        Text("样式")
+      } footer: {
+        Text("背景不透明度调到 0 再加描边，遮挡最少。")
       }
       Section("位置") {
-        SettingStepper(title: "水平边距", value: $h, range: 0...100) { "\(Int($0))" }.settingAnchor("CaptionStylePanel/水平边距")
-        SettingStepper(title: "底部边距", value: $b, range: 0...200) { "\(Int($0))" }.settingAnchor("CaptionStylePanel/底部边距")
         Toggle("允许拖动字幕", isOn: $drag).settingAnchor("CaptionStylePanel/允许拖动字幕")
+        SettingStepper(title: "水平边距", value: $h, range: 0...100) { "\(Int($0))" }
+          .settingAnchor("CaptionStylePanel/水平边距")
+        SettingStepper(title: "底部边距", value: $b, range: 0...200) { "\(Int($0))" }
+          .settingAnchor("CaptionStylePanel/底部边距")
       }
-    }.navigationTitle("字幕样式")
+    }
+    .piliCompactSettingsList()
+    .navigationTitle("字幕样式")
+    .navigationBarTitleDisplayMode(.inline)
   }
 }
 private enum CaptionInsetKey: EnvironmentKey { static let defaultValue: CGFloat = 0 }
@@ -333,8 +386,10 @@ struct CaptionLine: View {
   @AppStorage("caption.bottom") private var b = 24.0
   @AppStorage("caption.opacity") private var opacity = 0.67
   @AppStorage("caption.weight") private var weight = 6.0
-  @AppStorage("caption.stroke") private var stroke = 2.0
+  @AppStorage("caption.stroke") private var stroke = 0.0
   @AppStorage("caption.drag") private var drag = false
+  @AppStorage("caption.textColor") private var textColorPacked = 0xffff_ffff
+  @AppStorage("caption.bgColor") private var bgColorPacked = 0xff00_0000
   @State private var initial: Double?
   private var font: Font {
     let weights: [Font.Weight] = [
@@ -345,16 +400,19 @@ struct CaptionLine: View {
   }
   var body: some View {
     let glyph = Text(verbatim: text).font(font).multilineTextAlignment(.center)
+    let fg = NightAppearance.rgb(textColorPacked)
+    let bg = NightAppearance.rgb(bgColorPacked)
     ZStack {
-      if stroke > 0 && opacity == 0 {
+      if stroke > 0 {
         ForEach(0..<8, id: \.self) { i in
           glyph.foregroundStyle(.black).offset(
             x: cos(Double(i) * Double.pi / 4) * stroke / 2, y: sin(Double(i) * Double.pi / 4) * stroke / 2
           ).accessibilityHidden(true)
         }
       }
-      glyph.foregroundStyle(.white)
-    }.padding(4).background(.black.opacity(opacity), in: RoundedRectangle(cornerRadius: 3))
+      glyph.foregroundStyle(fg)
+    }.padding(.horizontal, 6).padding(.vertical, 4)
+      .background(bg.opacity(opacity), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
       .gesture(
         DragGesture().onChanged { v in
           guard interactive && drag else { return }

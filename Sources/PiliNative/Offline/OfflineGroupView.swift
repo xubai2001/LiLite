@@ -36,8 +36,10 @@ struct OfflineGroupView: View {
     "offline.last." + (accounts.state.active ?? "guest") + ":" + groupID + ":"
       + (archiveFilter ?? "")
   }
+  private static let runtimeStore: UserDefaults = UserDefaults(suiteName: "com.lilite.runtime.state") ?? .standard
   private var last: String? {
-    PlaybackMemory.enabled ? UserDefaults.standard.string(forKey: key) : nil
+    guard PlaybackMemory.enabled else { return nil }
+    return Self.runtimeStore.string(forKey: key) ?? UserDefaults.standard.string(forKey: key)
   }
   private func play(_ v: OfflineVideo?) {
     let r = rows.filter {
@@ -154,7 +156,7 @@ struct OfflineGroupView: View {
         }
       }.piliSheet(item: $updater) { OfflineBatchPanel(request: $0) }.piliSheet(item: $queue) { q in
         OfflineQueuePlayer(items: q.items, initial: q.start) { v in
-          if PlaybackMemory.enabled { UserDefaults.standard.set(v.token, forKey: key) }
+          if PlaybackMemory.enabled { Self.runtimeStore.set(v.token, forKey: key) }
         }
       }.onChange(of: scope) { _, _ in
         queue = nil; updater = nil

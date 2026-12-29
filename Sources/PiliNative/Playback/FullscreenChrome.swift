@@ -429,11 +429,10 @@ struct PlayerStatusRow: View {
 struct FullscreenSeekBar: View {
   let clock: ViewportClock
   @ObservedObject var readout: ViewportReadout
+  @ObservedObject var scrubState: ViewportScrubState
   let seek: (Double) -> Void
   let editing: (Bool) -> Void
-  var external: Double?
   var marks: AnyView?
-  @Binding var scrub: Double?
   /// The inline player's smaller version: 12 pt times and a 4 pt bar.
   var compact = false
   @State private var detents = SlideDetents()
@@ -441,10 +440,10 @@ struct FullscreenSeekBar: View {
   @State private var origin: Double?
   @Environment(\.scenePhase) private var scenePhase
   @GestureState private var dragging = false
-  private var time: Double { scrub ?? external ?? readout.seconds }
+  private var time: Double { scrubState.scrub ?? scrubState.horizontalSeek ?? readout.seconds }
   private func cancelDrag() {
-    guard scrub != nil || origin != nil else { return }
-    scrub = nil
+    guard scrubState.scrub != nil || origin != nil else { return }
+    scrubState.scrub = nil
     origin = nil
     detents.finish()
     editing(false)
@@ -456,7 +455,8 @@ struct FullscreenSeekBar: View {
         let w = max(1, g.size.width)
         let total = max(0.01, clock.duration)
         let fraction = min(1, max(0, time / total))
-        let height: CGFloat = compact ? (scrub == nil ? 4 : 6) : (scrub == nil ? 6 : 8)
+        let scrubbing = scrubState.scrub != nil
+        let height: CGFloat = compact ? (scrubbing ? 6 : 4) : (scrubbing ? 8 : 6)
         ZStack(alignment: .leading) {
           Rectangle().fill(.white.opacity(0.24))
           ForEach(readout.buffers.indices, id: \.self) { i in
@@ -477,21 +477,21 @@ struct FullscreenSeekBar: View {
             .updating($dragging) { _, active, _ in active = true }
             .onChanged { v in
               guard clock.duration > 0 else { return }
-              if scrub == nil {
+              if scrubState.scrub == nil {
                 TouchFeedback.light(); editing(true)
                 origin = min(1, max(0, readout.seconds / clock.duration))
               }
               let f = min(1, max(0, v.location.x / w))
-              scrub = f * clock.duration
+              scrubState.scrub = f * clock.duration
               detents.move(f, origin: origin)
             }.onEnded { v in
               if clock.duration > 0 { seek(min(1, max(0, v.location.x / w)) * clock.duration) }
-              scrub = nil
+              scrubState.scrub = nil
               origin = nil
               detents.finish()
               editing(false)
             })
-        .animation(.easeOut(duration: 0.15), value: scrub == nil)
+        .animation(.easeOut(duration: 0.15), value: scrubbing)
       }
       .frame(height: compact ? 28 : 32)
       Text(clockText(clock.duration)).frame(minWidth: compact ? 34 : 42, alignment: .trailing)
@@ -509,6 +509,36 @@ struct FullscreenSeekBar: View {
     .onChange(of: dragging) { _, active in if !active { cancelDrag() } }
     .onChange(of: scenePhase) { _, phase in if phase != .active { cancelDrag() } }
     .onDisappear { cancelDrag() }
+  }
+}
+
+/// Isolated leaf overlay for the scrub preview thumbnail so scrubbing never re-renders `Theater`.
+struct ScrubPreviewOverlay: View {
+  @ObservedObject var scrubState: ViewportScrubState
+  let timeline: TimelineState
+  let limit: CGSize
+  let corner: CGFloat
+  let shadowRadius: CGFloat
+  let trailingPadding: CGFloat
+  let bottomPadding: CGFloat
+
+  var body: some View {
+    Group {
+      if let seconds = scrubState.scrub {
+        VStack {
+          Spacer(minLength: 0)
+          HStack {
+            Spacer(minLength: 0)
+            ShotPreview(state: timeline, seconds: seconds, limit: limit, corner: corner, framed: true)
+              .shadow(color: .black.opacity(0.35), radius: shadowRadius, y: 2)
+          }
+          .padding(.trailing, trailingPadding).padding(.bottom, bottomPadding)
+        }
+        .allowsHitTesting(false)
+        .transition(.opacity)
+      }
+    }
+    .animation(PlayerChromeMotion.fade, value: scrubState.scrub == nil)
   }
 }
 

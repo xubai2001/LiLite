@@ -14,6 +14,7 @@ extension EnvironmentValues {
 struct PiliNavigationStack<Content: View>: View {
   private let content: Content
   @Environment(\.incomingTabLink) private var incoming
+  @AppStorage("layout.cardZoomEnabled") private var cardZoomEnabled = true
   @AppStorage(CardZoomStyle.key) private var zoomStyle = CardZoomStyle.system.rawValue
   @State private var tabBarHidden = false
   init(@ViewBuilder content: () -> Content) { self.content = content() }
@@ -28,10 +29,12 @@ struct PiliNavigationStack<Content: View>: View {
           if tabBarHidden != hidden { tabBarHidden = hidden }
         }.frame(width: 0, height: 0))
     }.toolbar(tabBarHidden || incoming?.wrappedValue != nil ? .hidden : .visible, for: .tabBar)
+      .environment(\.cardZoom, cardZoomEnabled)
       .environment(\.cardZoomStyle, CardZoomStyle(rawValue: zoomStyle) ?? .system)
       .piliTabBarBackground()
-      // One set of card-menu sheets and dialogs for every page of this stack.
+      // One set of card-menu sheets and gallery viewer for every page of this stack.
       .modifier(ArchiveCoverPresenter())
+      .modifier(GalleryViewerPresenter())
       // Only this stack consumes the tab's route. Pushed pages and their sheets can host stacks of their own.
       .environment(\.incomingTabLink, nil)
   }

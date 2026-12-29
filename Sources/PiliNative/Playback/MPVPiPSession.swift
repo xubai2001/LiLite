@@ -1,4 +1,5 @@
 import AVKit
+import Combine
 import UIKit
 
 /// The same sample-buffer PiP contract as ios/Runner/PipPlugin.swift, without Flutter texture hooks.
@@ -9,7 +10,7 @@ import UIKit
   private var controller: AVPictureInPictureController?
   private var frames: MPVPiPFrames?
   private var possible: NSKeyValueObservation?
-  private var clock: Timer?
+  private var cancellables = Set<AnyCancellable>()
   private var timeout: Task<Void, Never>?
   private var backgroundCheck: Task<Void, Never>?
   private var pending = false
@@ -25,8 +26,9 @@ import UIKit
   private var invalidated = false
   private var renderSize = CGSize.zero
   private var item: ObjectIdentifier?
+  private var cachedAutoEnter: Bool = UserDefaults.standard.bool(forKey: "play.autoPiP")
   var keepsVideo: Bool { active || pending || automaticPending }
-  private var autoEnter: Bool { UserDefaults.standard.bool(forKey: "play.autoPiP") }
+  private var autoEnter: Bool { cachedAutoEnter }
   private final class SourceView: UIView {
     override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
     var display: AVSampleBufferDisplayLayer { layer as! AVSampleBufferDisplayLayer }
@@ -58,11 +60,21 @@ import UIKit
       DispatchQueue.main.async { [weak self] in self?.startIfPossible() }
     }
     NotificationCenter.default.addObserver(self, selector: #selector(startRequested(_:)), name: .piliStartPictureInPicture, object: player)
-    let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
-      MainActor.assumeIsolated { self?.update() }
-    }
-    clock = timer
-    RunLoop.main.add(timer, forMode: .common)
+    // Event-driven updates replace the previous 4Hz main-thread Timer + UserDefaults poll.
+    player.statePublisher
+      .merge(with: player.itemPublisher.map { _ in () })
+      .sink { [weak self] _ in self?.update() }
+      .store(in: &cancellables)
+    NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+      .map { _ in UserDefaults.standard.bool(forKey: "play.autoPiP") }
+      .removeDuplicates()
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] enabled in
+        guard let self else { return }
+        self.cachedAutoEnter = enabled
+        self.update()
+      }
+      .store(in: &cancellables)
   }
   func attach(to window: UIWindow) {
     guard !invalidated else { return }
@@ -73,7 +85,7 @@ import UIKit
       window.insertSubview(source, at: 0)
     }
     update()
-    player?.renderer.refreshPiP()
+    if autoEnter || keepsVideo { player?.renderer.refreshPiP() }
   }
   func update() {
     guard !invalidated, let player, let frames else { return }
@@ -100,13 +112,17 @@ import UIKit
     feeding = true
     if let window = source.window, size.width > 0, size.height > 0 {
       let width = window.bounds.width
-      source.frame = CGRect(x: 0, y: window.safeAreaInsets.top, width: width,
+      let targetFrame = CGRect(x: 0, y: window.safeAreaInsets.top, width: width,
         height: min(window.bounds.height, width * size.height / size.width))
+      if source.frame != targetFrame { source.frame = targetFrame }
     }
     let playing = player.timeControlStatus == .playing
     CMTimebaseSetRateAndAnchorTime(frames.timebase, rate: playing ? Double(player.rate) : 0,
       anchorTime: player.currentTime(), immediateSourceTime: CMClockGetTime(CMClockGetHostTimeClock()))
-    controller?.canStartPictureInPictureAutomaticallyFromInline = automatic && hasFrame && playing
+    let canAuto = automatic && hasFrame && playing
+    if controller?.canStartPictureInPictureAutomaticallyFromInline != canAuto {
+      controller?.canStartPictureInPictureAutomaticallyFromInline = canAuto
+    }
     controller?.invalidatePlaybackState()
     player.renderer.configurePiP(frames, source: size, render: renderSize, active: active,
       enabled: true)
@@ -137,6 +153,9 @@ import UIKit
   func willResignActive() {
     update()
     automaticPending = autoEnter && hasFrame && player?.rate != 0 && controller?.isPictureInPicturePossible == true
+    if automaticPending {
+      player?.renderer.refreshPiP()
+    }
     update()
   }
   func didEnterBackground() {
@@ -200,8 +219,7 @@ import UIKit
     invalidated = true
     timeout?.cancel()
     backgroundCheck?.cancel()
-    clock?.invalidate()
-    clock = nil
+    cancellables.removeAll()
     possible = nil
     NotificationCenter.default.removeObserver(self)
     requestedStop = true
@@ -220,6 +238,7 @@ import UIKit
     requestedStop = false
     restoring = false
     setActive(true)
+    player?.ensureBackgroundPiPRenderer()
     player?.renderer.refreshPiP()
   }
   func pictureInPictureControllerDidStartPictureInPicture(_ c: AVPictureInPictureController) {

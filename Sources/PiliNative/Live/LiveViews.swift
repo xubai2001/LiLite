@@ -151,7 +151,9 @@ struct LiveDirectory: View {
 }
 struct LivePlayer: View {
   let id: Int64, title: String
-  @StateObject private var chat = LiveChat()
+  /// Non-observed in `LivePlayer` so high-frequency WebSocket danmaku/online ticks only re-render
+  /// tiny leaf observers (`LiveChatFeedObserver`, `LiveAnchorBarObserver`) instead of `Theater`.
+  @State private var chat = LiveChat()
   @StateObject private var liveTrack = LiveOverlayTimeline()
   @StateObject private var liveInspector = BulletInspector()
   @AppStorage("dm.tap") private var inspectLive = true
@@ -176,7 +178,8 @@ struct LivePlayer: View {
   @State private var header: LiveRoomHeader?
   @State private var headerRevision = 0
   @State private var headerUnavailable = false
-  private var roomTitle: String { chat.roomTitle ?? header?.room_info?.title ?? title }
+  @State private var liveRoomTitle: String?
+  private var roomTitle: String { liveRoomTitle ?? header?.room_info?.title ?? title }
   private var headerOwner: String? { accounts.state.owner(.role(.heartbeat)) }
   @State private var resolvingError: String?
   @State private var resolveAttempt = 0
@@ -227,9 +230,6 @@ struct LivePlayer: View {
   private var showChat: Bool {
     get { preferences.liveBullets }
     nonmutating set { preferences.liveBullets = newValue }
-  }
-  private var visible: [LiveLine] {
-    chat.lines.filter { shield?.hides($0) != true }
   }
   @ViewBuilder private var theater: some View {
     if let player {
@@ -539,22 +539,17 @@ struct LivePlayer: View {
   }
   /// The room's chat on its dark background (or on bubbles over a portrait stream).
   private func chatFeed(bubbles: Bool) -> some View {
-    VStack(spacing: 0) {
-      if let err = chat.status {
-        HStack(spacing: 8) {
-          Text(err).font(.footnote).foregroundStyle(.white.opacity(0.6)).lineLimit(2)
-          Button("重新连接弹幕") { chatReload += 1 }.font(.footnote.weight(.medium))
-        }
-        .padding(.horizontal, 14).padding(.vertical, 6)
-      }
-      LiveChatFeed(lines: visible, anchor: identity?.uid, bubbles: bubbles) { line in
+    LiveChatFeedObserver(
+      chat: chat, anchor: identity?.uid, bubbles: bubbles,
+      onReload: { chatReload += 1 },
+      onSelect: { line in
         guard let room = identity?.room_id, line.room == room else { return }
         let paid = line.paidID.flatMap { id in
           chat.paid.items.first { $0.id == id && $0.uid == line.uid }
         }
         selectedMessage = .init(line: line, paid: paid, room: room, owner: accounts.state.active)
       }
-    }
+    )
   }
   /// The room's row over the top of the fullscreen picture: title, audience and the room's tools,
   /// clear of the island and of the lock in the top trailing corner.
@@ -563,11 +558,7 @@ struct LivePlayer: View {
     return HStack(spacing: 14) {
       VStack(alignment: .leading, spacing: 2) {
         Text(roomTitle).font(.subheadline.weight(.semibold)).lineLimit(1)
-        HStack(spacing: 8) {
-          if let count = chat.online { Text("在线 " + count.formatted()) }
-          LiveStartedLabel(timestamp: liveStarted)
-        }
-        .font(.caption).foregroundStyle(.white.opacity(0.75))
+        LiveFullscreenOnlineLabel(chat: chat, started: liveStarted)
       }
       Spacer(minLength: 12)
       if let player, allowCapture, !audioOnly { CaptureButton(player: player) }
@@ -589,58 +580,27 @@ struct LivePlayer: View {
   }
   @ViewBuilder private var anchorBar: some View {
     if let identity {
-      LiveAnchorBar(room: identity, info: header, watched: chat.watched, online: chat.online,
-        started: liveStarted) { ranks = true }
+      LiveAnchorBarObserver(chat: chat, room: identity, info: header, started: liveStarted) {
+        ranks = true
+      }
     } else if let resolvingError {
       Button("重新读取房间") { resolveAttempt += 1 }.accessibilityHint(resolvingError)
         .foregroundStyle(.white).padding(12)
     }
   }
   @ViewBuilder private var conversation: some View {
-    let visible = self.visible
-    if let online = chat.online { Label("在线 " + online.formatted(),systemImage:"person.2").font(.caption).padding(.horizontal) }
-    if let n = chat.popularity, n > 0 {
-      Label("直播人气 " + String(n), systemImage: "person.2").piliFont(.caption).padding(
-        .horizontal)
-    }
-    if let err = chat.status {
-      HStack {
-        Text(err).piliFont(.caption).foregroundStyle(.secondary)
-        Button("重新连接弹幕") { chatReload += 1 }
-      }.padding(.horizontal)
-    }
-    ScrollViewReader { proxy in
-      List(visible) { line in
-        Button {
-          guard let room = identity?.room_id, line.room == room else { return }
-          let paid = line.paidID.flatMap { id in
-            chat.paid.items.first { $0.id == id && $0.uid == line.uid }
-          }
-          selectedMessage = .init(line: line, paid: paid, room: room, owner: accounts.state.active)
-        } label: {
-          LiveMessageRow(line: line, anchor: identity?.uid)
-        }.buttonStyle(.plain).id(line.id)
-          .onAppear {
-            if readingOlder, line.id == visible.last?.id { readingOlder = false }
-          }
-      }
-      .listStyle(.plain)
-      .simultaneousGesture(
-        DragGesture(minimumDistance: 16).onChanged { drag in
-          if drag.translation.height > 16 { readingOlder = true }
+    LiveConversationObserver(
+      chat: chat, anchor: identity?.uid, readingOlder: $readingOlder,
+      hasSelection: selectedMessage != nil,
+      onReload: { chatReload += 1 },
+      onSelect: { line in
+        guard let room = identity?.room_id, line.room == room else { return }
+        let paid = line.paidID.flatMap { id in
+          chat.paid.items.first { $0.id == id && $0.uid == line.uid }
         }
-      )
-      .overlay(alignment: .bottomTrailing) {
-        if readingOlder {
-          Button("回到底部") {
-            readingOlder = false
-            if let last = visible.last { proxy.scrollTo(last.id, anchor: .bottom) }
-          }.buttonStyle(.borderedProminent).padding(8)
-        }
-      }.onChange(of: visible.last?.id) { _, n in
-        if let n, !readingOlder, selectedMessage == nil { proxy.scrollTo(n, anchor: .bottom) }
+        selectedMessage = .init(line: line, paid: paid, room: room, owner: accounts.state.active)
       }
-    }
+    )
     if let identity {
       LiveComposer(room: identity.room_id, reply: $replyTo)
         .id("\(identity.room_id):\(accounts.state.active ?? "")")
@@ -870,11 +830,15 @@ struct LivePlayer: View {
       guard visitAttempts.insert(key).inserted else { return }
       try? await BiliAPI.shared.recordLiveVisit(room: room, owner: owner)
     }
-    .onChange(of: chat.roomTitle) { _,latest in
-      guard let room=identity?.room_id, let latest else {return}
-      liveCard = .init(.live,id:String(room),title:latest,author:header?.anchor_info?.base_info?.uname,
-        authorID:identity.map{String($0.uid)},thumb:header?.room_info?.cover.flatMap(httpsURL))
-      transport.updateRoom(room,title:latest,artist:header?.anchor_info?.base_info?.uname,cover:header?.room_info?.cover.flatMap(httpsURL))
+    .onChange(of: shield, initial: true) { _, next in
+      chat.setShield(next)
+    }
+    .onReceive(chat.$roomTitle.removeDuplicates()) { latest in
+      if liveRoomTitle != latest { liveRoomTitle = latest }
+      guard let room = identity?.room_id, let latest else { return }
+      liveCard = .init(.live, id: String(room), title: latest, author: header?.anchor_info?.base_info?.uname,
+        authorID: identity.map { String($0.uid) }, thumb: header?.room_info?.cover.flatMap(httpsURL))
+      transport.updateRoom(room, title: latest, artist: header?.anchor_info?.base_info?.uname, cover: header?.room_info?.cover.flatMap(httpsURL))
     }
     .onChange(of: preferences.background) { _, _ in transport.setSessionPreferences(preferences) }
     .onChange(of: preferences.controls) { _, _ in transport.setSessionPreferences(preferences) }
@@ -916,6 +880,99 @@ struct LivePlayer: View {
   }
   private func qualityName(_ q: Int) -> String {
     PlaybackOption.liveName(q)
+  }
+}
+
+private struct LiveChatFeedObserver: View {
+  @ObservedObject var chat: LiveChat
+  let anchor: Int64?
+  let bubbles: Bool
+  let onReload: () -> Void
+  let onSelect: (LiveLine) -> Void
+  var body: some View {
+    VStack(spacing: 0) {
+      if let err = chat.status {
+        HStack(spacing: 8) {
+          Text(err).font(.footnote).foregroundStyle(.white.opacity(0.6)).lineLimit(2)
+          Button("重新连接弹幕", action: onReload).font(.footnote.weight(.medium))
+        }
+        .padding(.horizontal, 14).padding(.vertical, 6)
+      }
+      LiveChatFeed(lines: chat.visibleLines, anchor: anchor, bubbles: bubbles, select: onSelect)
+    }
+  }
+}
+
+private struct LiveAnchorBarObserver: View {
+  @ObservedObject var chat: LiveChat
+  let room: LiveRoomIdentity
+  let info: LiveRoomHeader?
+  let started: Int64?
+  let ranks: () -> Void
+  var body: some View {
+    LiveAnchorBar(
+      room: room, info: info, watched: chat.watched, online: chat.online,
+      started: started, ranks: ranks)
+  }
+}
+
+private struct LiveFullscreenOnlineLabel: View {
+  @ObservedObject var chat: LiveChat
+  let started: Int64?
+  var body: some View {
+    HStack(spacing: 8) {
+      if let count = chat.online { Text("在线 " + count.formatted()) }
+      LiveStartedLabel(timestamp: started)
+    }
+    .font(.caption).foregroundStyle(.white.opacity(0.75))
+  }
+}
+
+private struct LiveConversationObserver: View {
+  @ObservedObject var chat: LiveChat
+  let anchor: Int64?
+  @Binding var readingOlder: Bool
+  let hasSelection: Bool
+  let onReload: () -> Void
+  let onSelect: (LiveLine) -> Void
+  var body: some View {
+    let visible = chat.visibleLines
+    if let online = chat.online { Label("在线 " + online.formatted(), systemImage: "person.2").font(.caption).padding(.horizontal) }
+    if let n = chat.popularity, n > 0 {
+      Label("直播人气 " + String(n), systemImage: "person.2").piliFont(.caption).padding(.horizontal)
+    }
+    if let err = chat.status {
+      HStack {
+        Text(err).piliFont(.caption).foregroundStyle(.secondary)
+        Button("重新连接弹幕", action: onReload)
+      }.padding(.horizontal)
+    }
+    ScrollViewReader { proxy in
+      List(visible) { line in
+        Button { onSelect(line) } label: {
+          LiveMessageRow(line: line, anchor: anchor)
+        }.buttonStyle(.plain).id(line.id)
+          .onAppear {
+            if readingOlder, line.id == visible.last?.id { readingOlder = false }
+          }
+      }
+      .listStyle(.plain)
+      .simultaneousGesture(
+        DragGesture(minimumDistance: 16).onChanged { drag in
+          if drag.translation.height > 16 { readingOlder = true }
+        }
+      )
+      .overlay(alignment: .bottomTrailing) {
+        if readingOlder {
+          Button("回到底部") {
+            readingOlder = false
+            if let last = visible.last { proxy.scrollTo(last.id, anchor: .bottom) }
+          }.buttonStyle(.borderedProminent).padding(8)
+        }
+      }.onChange(of: visible.last?.id) { _, n in
+        if let n, !readingOlder, !hasSelection { proxy.scrollTo(n, anchor: .bottom) }
+      }
+    }
   }
 }
 

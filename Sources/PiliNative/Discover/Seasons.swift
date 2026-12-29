@@ -154,22 +154,37 @@ struct EpisodePlayer: View {
     }
   }
   private func screen(_ episode: SeasonInfo.Episode) -> some View {
-    Theater(
+    let coverURL = episode.cover.flatMap(httpsURL) ?? (season ?? loadedSeason)?.cover.flatMap(httpsURL)
+    let showCover = !model.videoFrameReady && model.error == nil
+    return Theater(
       player: model.engine,
       overlay: AnyView(
         ZStack(alignment: .bottom) {
           if dm && !theater {
             BulletOverlay(
-              items: model.bullets, time: model.seconds, revision: model.revision,
+              items: model.bullets, revision: model.revision,
               clock: model.engine, inspector: bulletInspector)
           }
         }),
       interaction: AnyView(
         ZStack {
+          if let coverURL {
+            SiteThumbnail(url: coverURL) {
+              $0.resizable().scaledToFit()
+            } placeholder: {
+              Color.clear
+            }
+            .opacity(showCover ? 1 : 0)
+            .animation(.easeOut(duration: 0.14), value: showCover)
+            .allowsHitTesting(false).accessibilityHidden(true)
+          }
           if model.ready {
             PlayerGestures(
               model: model, inspector: dm && tapBullet ? bulletInspector : nil,
               enterTheater: { theater = true })
+          }
+          if !model.videoFrameReady && model.error == nil && (autoplay || model.playing) {
+            DelayedSpinner()
           }
           if model.ready{VStack{Spacer();HStack{EpisodeClipPrompt(model:model);Spacer()}.padding(.leading,6)}.padding(.bottom,44)}
           if dm && tapBullet {
@@ -357,7 +372,11 @@ struct EpisodePlayer: View {
     ) {
       if prepared == ticket(episode) { screen(episode) }
       else {
-        PlaybackCover(title: episode.label, url: episode.cover.flatMap(httpsURL), enabled: episode.cid > 0) {
+        PlaybackCover(
+          title: episode.label,
+          url: episode.cover.flatMap(httpsURL) ?? (season ?? loadedSeason)?.cover.flatMap(httpsURL),
+          enabled: episode.cid > 0, showPlayButton: !autoplay
+        ) {
           manualTicket = ticket(episode); reload += 1
         }
       }

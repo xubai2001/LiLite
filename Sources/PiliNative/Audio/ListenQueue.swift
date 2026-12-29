@@ -113,6 +113,7 @@ struct ListenTrack: Codable, Identifiable, Equatable {
   private var restoreTask: Task<Void, Never>?
   private var restoreActions: [@MainActor () -> Void] = []
   private var queueWrite: Task<Void, Never>?
+  private static let runtimeStore: UserDefaults = UserDefaults(suiteName: "com.lilite.runtime.state") ?? .standard
   private init() { player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible }
   func activate(account: String?) {
     let key = "audio.queue." + (account ?? "guest")
@@ -128,11 +129,14 @@ struct ListenTrack: Codable, Identifiable, Equatable {
     restoreTask = Task {
       let saved = await Task.detached(priority: .userInitiated) {
         if let previousWrite { await previousWrite.value }
-        let defaults = UserDefaults.standard
-        let mark = defaults.data(forKey: key + ".position").flatMap {
+        let store = UserDefaults(suiteName: "com.lilite.runtime.state") ?? .standard
+        let legacy = UserDefaults.standard
+        let markData = store.data(forKey: key + ".position") ?? legacy.data(forKey: key + ".position")
+        let mark = markData.flatMap {
           try? JSONDecoder().decode(ListenMark.self, from: $0)
         }
-        let tracks = defaults.data(forKey: key).flatMap {
+        let tracksData = store.data(forKey: key) ?? legacy.data(forKey: key)
+        let tracks = tracksData.flatMap {
           try? JSONDecoder().decode([ListenTrack].self, from: $0)
         } ?? []
         return (mark, tracks)
@@ -176,7 +180,7 @@ struct ListenTrack: Codable, Identifiable, Equatable {
     if !serviceQueue {
       stop()
       mark = nil
-      UserDefaults.standard.removeObject(forKey: scope + ".position")
+      Self.runtimeStore.removeObject(forKey: scope + ".position")
     }
     tracks = []
     save()
@@ -196,13 +200,13 @@ struct ListenTrack: Codable, Identifiable, Equatable {
     }
     if duration > 0 && clock >= max(0, duration - 1) {
       mark = nil
-      UserDefaults.standard.removeObject(forKey: scope + ".position")
+      Self.runtimeStore.removeObject(forKey: scope + ".position")
       return
     }
     let m = ListenMark(track: t, anchor: anchorID, seconds: clock, sourceQueue: serviceQueue)
     if let d = try? JSONEncoder().encode(m) {
       mark = m
-      UserDefaults.standard.set(d, forKey: scope + ".position")
+      Self.runtimeStore.set(d, forKey: scope + ".position")
     }
   }
   func hydrateSong(_ song: AudioSong) {
@@ -270,7 +274,10 @@ struct ListenTrack: Codable, Identifiable, Equatable {
     queueWrite = Task.detached(priority: .utility) {
       defer { finished() }
       if let previous { await previous.value }
-      if let data = try? JSONEncoder().encode(rows) { UserDefaults.standard.set(data, forKey: key) }
+      if let data = try? JSONEncoder().encode(rows) {
+        let store = UserDefaults(suiteName: "com.lilite.runtime.state") ?? .standard
+        store.set(data, forKey: key)
+      }
     }
   }
   func add(_ track: ListenTrack) {

@@ -15,6 +15,7 @@ struct LiveRoomBackdrop: View {
           SiteThumbnail(url: url) { $0.resizable().scaledToFill() } placeholder: { Color.clear }
             .blur(radius: 48, opaque: true)
             .overlay(Color.black.opacity(0.55))
+            .drawingGroup(opaque: true)
             .transition(.opacity)
         }
       }
@@ -140,6 +141,7 @@ struct LiveChatFeed: View {
   /// Lines drawn on their own dark bubbles, for chat laid over the picture.
   var bubbles = false
   let select: (LiveLine) -> Void
+  @AppStorage("live.medal") private var showMedal = true
   @State private var reading = false
   @State private var unseen = 0
   @State private var lastSeen: UUID?
@@ -149,7 +151,7 @@ struct LiveChatFeed: View {
         LazyVStack(alignment: .leading, spacing: bubbles ? 6 : 8) {
           ForEach(lines) { line in
             Button { select(line) } label: {
-              LiveChatLine(line: line, anchor: anchor, bubble: bubbles)
+              LiveChatLine(line: line, anchor: anchor, bubble: bubbles, showMedal: showMedal)
             }
             .buttonStyle(.plain)
             .id(line.id)
@@ -196,7 +198,7 @@ struct LiveChatLine: View {
   let line: LiveLine
   var anchor: Int64? = nil
   var bubble = false
-  @AppStorage("live.medal") private var showMedal = true
+  var showMedal = true
   var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: 5) {
       if let anchor, anchor == line.uid {

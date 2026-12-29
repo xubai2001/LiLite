@@ -48,6 +48,78 @@ struct ImageDisplaySource: ViewModifier {
     content.environment(\.imageDisplay, ImageDisplay(quality: quality, tint: tint))
   }
 }
+
+/// Social, comment, and gallery display flags hoisted once near the app root so scrolling feeds
+/// and comment lists do not create hundreds of redundant `@AppStorage` observers per row.
+struct SocialDisplaySettings: Equatable {
+  var wordSearch = false
+  var replyFontScale = 1.0
+  var emotePreview = false
+  var decorate = true
+  var showMedal = true
+  var showDispute = false
+  var showInteraction = true
+  var sidePreview = false
+  var longMenu = false
+  var livePhotos = true
+  var blockedCreators: Set<Int64> = []
+
+  static var stored: SocialDisplaySettings {
+    let d = UserDefaults.standard
+    return SocialDisplaySettings(
+      wordSearch: d.bool(forKey: "reply.wordSearch"),
+      replyFontScale: d.object(forKey: ReplyTypography.scaleKey) as? Double ?? 1.0,
+      emotePreview: d.bool(forKey: "emote.preview"),
+      decorate: d.object(forKey: "appearance.decorate") as? Bool ?? true,
+      showMedal: d.object(forKey: "live.medal") as? Bool ?? true,
+      showDispute: d.bool(forKey: "social.dispute"),
+      showInteraction: d.object(forKey: "social.interaction") as? Bool ?? true,
+      sidePreview: d.bool(forKey: "images.sidePreview"),
+      longMenu: d.bool(forKey: "images.longMenu"),
+      livePhotos: d.object(forKey: "images.live") as? Bool ?? true,
+      blockedCreators: RecommendationRules.current(d).blockedCreators
+    )
+  }
+}
+private struct SocialDisplayKey: EnvironmentKey { static let defaultValue: SocialDisplaySettings? = nil }
+extension EnvironmentValues {
+  var socialDisplay: SocialDisplaySettings? {
+    get { self[SocialDisplayKey.self] }
+    set { self[SocialDisplayKey.self] = newValue }
+  }
+}
+struct SocialDisplaySource: ViewModifier {
+  @AppStorage("reply.wordSearch") private var wordSearch = false
+  @AppStorage(ReplyTypography.scaleKey) private var replyFontScale = 1.0
+  @AppStorage("emote.preview") private var emotePreview = false
+  @AppStorage("appearance.decorate") private var decorate = true
+  @AppStorage("live.medal") private var showMedal = true
+  @AppStorage("social.dispute") private var showDispute = false
+  @AppStorage("social.interaction") private var showInteraction = true
+  @AppStorage("images.sidePreview") private var sidePreview = false
+  @AppStorage("images.longMenu") private var longMenu = false
+  @AppStorage("images.live") private var livePhotos = true
+  @AppStorage(RecommendationRules.key) private var localRules = Data()
+
+  func body(content: Content) -> some View {
+    content.environment(
+      \.socialDisplay,
+      SocialDisplaySettings(
+        wordSearch: wordSearch,
+        replyFontScale: replyFontScale,
+        emotePreview: emotePreview,
+        decorate: decorate,
+        showMedal: showMedal,
+        showDispute: showDispute,
+        showInteraction: showInteraction,
+        sidePreview: sidePreview,
+        longMenu: longMenu,
+        livePhotos: livePhotos,
+        blockedCreators: RecommendationRules.read(localRules).blockedCreators
+      )
+    )
+  }
+}
 struct NightImage: ViewModifier {
   @Environment(\.colorScheme) private var scheme
   @Environment(\.imageDisplay) private var display
