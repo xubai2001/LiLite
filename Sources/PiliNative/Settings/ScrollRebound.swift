@@ -13,7 +13,7 @@ import UIKit
   private var link: CADisplayLink?
   private var initial = CGPoint.zero, velocity = CGPoint.zero, target = CGPoint.zero
   private var activeX = false, activeY = false, began = 0.0
-  private var config: ScrollSpring? = Self.loadConfig()
+  private var config: ScrollSpring? = ScrollRebound.loadConfig()
   private nonisolated(unsafe) var defaultsObserver: NSObjectProtocol?
   init(host: UIView) {
     self.host = host; super.init()
@@ -23,7 +23,7 @@ import UIKit
     defaultsObserver = NotificationCenter.default.addObserver(
       forName: UserDefaults.didChangeNotification, object: UserDefaults.standard, queue: .main
     ) { [weak self] _ in
-      MainActor.assumeIsolated { self?.config = Self.loadConfig() }
+      MainActor.assumeIsolated { self?.config = ScrollRebound.loadConfig() }
     }
   }
   deinit {
