@@ -37,12 +37,16 @@ import UIKit
   private var backgrounded = false
   private var usedSoftwarePiPInBackground = false
   private var disabledVideoInBackground = false
+  private var frameWatchdogTask: Task<Void, Never>?
+  private var frameStallRecoveryStage = 0
+  private var lastStallReloadHost = -Double.infinity
   private var suspendBgTask: UIBackgroundTaskIdentifier = .invalid
   var backgroundOverride: Bool?
   var audioOnly = false { didSet { updateVideoTrack() } }
   var onUpdate: (() -> Void)?
   var onEnd: (() -> Void)?
   var onFailure: ((String) -> Void)?
+  var onStalledVideoReload: (() -> Void)?
   var backgroundPlaybackAllowed: Bool { backgroundOverride ?? UserDefaults.standard.bool(forKey: VideoTransport.backgroundKey) }
   var continuesInBackground: Bool { picture?.keepsVideo == true || backgroundPlaybackAllowed }
   var playbackItem: AnyObject? { currentItem }
@@ -147,6 +151,7 @@ import UIKit
   private func enterBackgroundIfNeeded() {
     guard !backgrounded else { return }
     backgrounded = true
+    cancelFrameWatchdog()
     picture?.didEnterBackground()
     endSuspendBackgroundTask()
     suspendBgTask = UIApplication.shared.beginBackgroundTask(withName: "pili.mpv.suspend") { [weak self] in
@@ -171,11 +176,12 @@ import UIKit
         position: position, rate: rate, host: host, after: done)
       refreshBackgroundPolicy()
     } else {
-      // Non-PiP background: GL context/shaders/FBOs stay warm (just blocked after glFinish).
-      // Apply background pause policy first; only disable video decoding if audio actually
-      // keeps playing in background so paused sessions need zero re-attach on return.
+      // Non-PiP background: GL context/shaders stay warm (just blocked after glFinish), while
+      // `vid=no` always releases the hardware VTDecompressionSession — even when paused. Holding
+      // an idle VideoToolbox session across background while other apps use the GPU/media engine
+      // invalidates the session (-12903) and freezes video frames permanently on resume.
       refreshBackgroundPolicy(allowPause: true, touchVideoTrack: false)
-      if !audioOnly && rate > 0 {
+      if !audioOnly {
         disabledVideoInBackground = true
         core.set("vid", "no")
       } else {
@@ -216,11 +222,22 @@ import UIKit
       core.rebindVideo(
         hardware: activeHardware, enabled: !audioOnly,
         position: position, rate: rate, host: host, after: ready)
+      if rate > 0 { armFrameWatchdog() }
     } else if hadDisabledVideo && !audioOnly {
-      // Returning from background audio: GL context and shaders stayed warm, and mpv 0.41's
-      // mp_switch_track_n natively seeks only the video demuxer to the live audio clock on
-      // `vid=auto` without flushing audio or stalling playback.
-      core.set("vid", "auto")
+      let position = currentTime().seconds
+      let host = ProcessInfo.processInfo.systemUptime
+      if timeControlStatus == .playing {
+        // Returning from background audio: mpv 0.41's mp_switch_track_n natively seeks only the
+        // video demuxer to the live audio clock on `vid=auto` without stalling audio.
+        core.set("vid", "auto")
+        armFrameWatchdog()
+      } else {
+        // Returning while paused: rebind video at the paused position so a fresh VideoToolbox
+        // decoder session and keyframe are ready the moment the user double-taps to play.
+        core.rebindVideo(
+          hardware: activeHardware, enabled: true,
+          position: position, rate: 0, host: host, after: ready)
+      }
     }
   }
   deinit {
@@ -292,9 +309,69 @@ import UIKit
       position: position, rate: currentRate, host: now,
       extraOptions: extraOptions, after: ready)
   }
+  private func cancelFrameWatchdog() {
+    frameWatchdogTask?.cancel()
+    frameWatchdogTask = nil
+  }
+  private func armFrameWatchdog() {
+    cancelFrameWatchdog()
+    guard let item = currentItem, !audioOnly, !backgrounded else { return }
+    let generation = item.generation
+    frameWatchdogTask = Task { @MainActor [weak self] in
+      guard let self else { return }
+      try? await Task.sleep(for: .milliseconds(350))
+      guard !Task.isCancelled, self.currentItem?.generation == generation,
+        !self.audioOnly, !self.backgrounded, self.timeControlStatus == .playing
+      else { return }
+      let anchorPos = self.currentTime().seconds
+      let anchorFrames = self.renderer.presentedFrameCount
+      try? await Task.sleep(for: .milliseconds(900))
+      guard !Task.isCancelled, self.currentItem?.generation == generation,
+        !self.audioOnly, !self.backgrounded, self.timeControlStatus == .playing,
+        self.playbackReady, self.state.width > 0, !self.state.buffering
+      else { return }
+      let nowPos = self.currentTime().seconds
+      let nowFrames = self.renderer.presentedFrameCount
+      if nowFrames != anchorFrames {
+        self.frameStallRecoveryStage = 0
+        return
+      }
+      // Audio & danmaku clock advanced while zero new video frames presented -> frozen video.
+      guard nowPos - anchorPos >= 0.45 else { return }
+      self.recoverFrozenVideoFrames(generation: generation)
+    }
+  }
+  private func recoverFrozenVideoFrames(generation: UUID) {
+    guard let item = currentItem, item.generation == generation, !audioOnly, !backgrounded else { return }
+    let now = ProcessInfo.processInfo.systemUptime
+    let position = currentTime().seconds
+    let currentRate = timeControlStatus == .playing ? Double(self.rate) : 0
+    if frameStallRecoveryStage == 0 {
+      frameStallRecoveryStage = 1
+      let ready = renderer.resetContext()
+      core.rebindVideo(
+        hardware: activeHardware, enabled: true,
+        position: position, rate: currentRate, host: now, after: ready)
+      armFrameWatchdog()
+    } else if frameStallRecoveryStage == 1 && activeHardware != "no" {
+      frameStallRecoveryStage = 2
+      activeHardware = activeHardware == "videotoolbox" ? "videotoolbox-copy" : "no"
+      let ready = renderer.resetContext()
+      core.rebindVideo(
+        hardware: activeHardware, enabled: true,
+        position: position, rate: currentRate, host: now, after: ready)
+      armFrameWatchdog()
+    } else if now - lastStallReloadHost >= 6.0 {
+      frameStallRecoveryStage = 3
+      lastStallReloadHost = now
+      onStalledVideoReload?()
+    }
+  }
   func load(video: String, audio: String?, reference: URL, start: Double, autoplay: Bool,
             volume: AudioMeasurements? = nil) {
     renderer.setPageReleased(false)
+    cancelFrameWatchdog()
+    frameStallRecoveryStage = 0
     request = (video, audio, reference, volume)
     cancelInterruption()
     currentItem = Item(url: video)
@@ -398,10 +475,12 @@ import UIKit
     setSpeed(normalSpeed)
     core.set("pause", "no")
     didPlay()
+    armFrameWatchdog()
     changes.send()
   }
   func pause() {
     cancelInterruption()
+    cancelFrameWatchdog()
     state.paused = true
     core.set("pause", "yes")
     changes.send()
@@ -409,6 +488,8 @@ import UIKit
   func playImmediately(atRate speed: Float) { play(); setSpeed(speed) }
   func stop() {
     cancelInterruption()
+    cancelFrameWatchdog()
+    frameStallRecoveryStage = 0
     core.stop()
     currentItem = nil
     state = MPVSnapshot()
@@ -432,6 +513,7 @@ import UIKit
     core.seek(target) { [weak self, weak item] ok in
       guard let self, let item, self.currentItem === item else { completionHandler(false); return }
       NotificationCenter.default.post(name: .piliEngineTimeJumped, object: item)
+      if self.timeControlStatus == .playing { self.armFrameWatchdog() }
       completionHandler(ok)
     }
     changes.send()

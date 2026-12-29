@@ -74,6 +74,9 @@ struct DetailView: View {
   @AppStorage("play.subtitleSize") private var subtitleSize = 16.0
   @State private var danmakuList = false
   @State private var playbackOptions = false
+  @State private var pendingMoreAction: (@MainActor () -> Void)?
+  @State private var handedOffToMiniPlayer = false
+  @Environment(\.dismiss) private var dismissPage
   @State private var theater = false
   @State private var theaterByRotation = false
   @State private var theaterCovering = false
@@ -417,24 +420,8 @@ struct DetailView: View {
         .padding(.horizontal, d(12)).padding(.top, d(10))
       }
       // The original has no tool row under the intro: these live in the player's 更多 sheet.
-      // Hung behind the head of the intro: a row of their own took a gap of the stack's spacing.
+      // Sheets live on DetailView.body (outside LazyVStack) so scroll recycling never drops them.
       .background { Color.clear
-        .piliSheet(isPresented: $playbackOptions) { ArchivePlaybackOptions(model: model, actions: moreActions) }
-        .piliSheet(isPresented: $bulletSettings) {
-          PiliNavigationStack {
-            DanmakuStylePanel().toolbar { Button("完成") { bulletSettings = false } }
-          }
-          .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
-        }
-        .piliSheet(isPresented: $danmakuList) {
-          if let currentCID = cid {
-            PiliNavigationStack {
-              DanmakuList(cid:currentCID,aid:video.aid,duration:model.duration,current:model.seconds,
-                seek:model.seek,snapshot:{bulletInspector.snapshot?() ?? []})
-                .toolbar { Button("关闭") { danmakuList = false } }
-            }
-          }
-        }
         .onChange(of: sponsorEnabled) { _, _ in Task { await model.reloadSponsors() } }
         .onChange(of: blockRules) { _, _ in Task { await model.reloadSponsors() } }
       }
@@ -511,20 +498,48 @@ struct DetailView: View {
         open: useMemberPanel && ownerMid != nil ? panel : .space)
     }
   }
-  /// Secondary tools on one horizontally scrolling line of quiet chips.
-  /// Hands the 更多 sheet the page's own panels (listen, danmaku list/settings, SponsorBlock).
-  private var moreActions: ArchiveMoreActions {
-    var a = ArchiveMoreActions(video: detail, cid: cid, story: interactiveStory)
-    if let detail, let cid {
+  /// Hands the 更多 sheet the page's metadata, cast target, danmaku snapshot, and host handoffs.
+  private func moreActions(for video: Video) -> ArchiveMoreActions {
+    let resolved = detail ?? video
+    var a = ArchiveMoreActions(
+      video: resolved,
+      cid: cid,
+      coverURL: resolved.cover,
+      castSubject: .archive(
+        bvid: resolved.bvid, aid: resolved.aid, cid: cid, title: resolved.title,
+        quality: model.quality),
+      story: interactiveStory,
+      danmakuSnapshot: { bulletInspector.snapshot?() ?? [] },
+      afterDismiss: { action in pendingMoreAction = action }
+    )
+    if let cid {
       a.listen = {
         let time = model.seconds
         model.engine.pause()
         model.playing = false
-        listenHandoff = ListenQueue.shared.handoff(ListenTrack(detail, cid: cid, origin: listenOrigin), at: time)
+        listenHandoff = ListenQueue.shared.handoff(
+          ListenTrack(resolved, cid: cid, origin: listenOrigin), at: time)
         listen = true
       }
-      a.enqueue = { ListenQueue.shared.add(ListenTrack(detail, cid: cid, origin: listenOrigin)) }
+      a.enqueue = {
+        ListenQueue.shared.add(ListenTrack(resolved, cid: cid, origin: listenOrigin))
+      }
       a.danmakuList = { danmakuList = true }
+    }
+    a.inAppMiniWindow = {
+      handedOffToMiniPlayer = true
+      if AgentAppBridge.shared.activeVideoContext?.model === model {
+        AgentAppBridge.shared.activeVideoContext = nil
+      }
+      let baseLink: SharedLink = cid.map { .archivePart(.video(resolved.bvid, nil), $0) }
+        ?? .video(resolved.bvid, nil)
+      InAppMiniPlayer.shared.present(
+        model: model,
+        title: resolved.title,
+        cover: resolved.cover,
+        restoreLink: baseLink
+      )
+      dismissPage()
     }
     a.danmakuSettings = { bulletSettings = true }
     if sponsorEnabled { a.sponsor = { sponsorPanel = true } }
@@ -854,6 +869,29 @@ struct DetailView: View {
       .onChange(of: source.bvid) { _, _ in
         intro.open = false; bulletDraft = ""; commentCount = nil; composeBullet = false
       }
+      .piliSheet(isPresented: $playbackOptions, onDismiss: {
+        if let pending = pendingMoreAction {
+          pendingMoreAction = nil
+          pending()
+        }
+      }) {
+        ArchivePlaybackOptions(model: model, actions: moreActions(for: video))
+      }
+      .piliSheet(isPresented: $bulletSettings) {
+        PiliNavigationStack {
+          DanmakuStylePanel().toolbar { Button("完成") { bulletSettings = false } }
+        }
+        .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+      }
+      .piliSheet(isPresented: $danmakuList) {
+        if let currentCID = cid {
+          PiliNavigationStack {
+            DanmakuList(cid: currentCID, aid: video.aid, duration: model.duration, current: model.seconds,
+              seek: model.seek, snapshot: { bulletInspector.snapshot?() ?? [] })
+              .toolbar { Button("关闭") { danmakuList = false } }
+          }
+        }
+      }
       .piliSheet(isPresented: $sponsorPanel) {
         PiliNavigationStack {
           SponsorList(model: model).toolbar {
@@ -890,6 +928,7 @@ struct DetailView: View {
       }
       .modifier(VideoPageAppearance()).modifier(PlaybackEdgeInsets())
       .onAppear {
+        if InAppMiniPlayer.shared.isActive { InAppMiniPlayer.shared.dismiss() }
         if brightness == nil { brightness = WindowMetrics.brightness }
         AgentAppBridge.shared.activeVideoContext = makeAgentVideoContext(video)
       }
@@ -899,7 +938,11 @@ struct DetailView: View {
       .onChange(of: detail?.bvid) { _, _ in
         AgentAppBridge.shared.activeVideoContext = makeAgentVideoContext(video)
       }
-      .videoPageNavigation(stopOnDisappear: !theater && !sponsorPanel && !playbackOptions && !danmakuList && !listen && !agentSheet) {
+      .videoPageNavigation(
+        player: model.engine,
+        stopOnDisappear: !handedOffToMiniPlayer && !theater && !sponsorPanel && !playbackOptions && !danmakuList && !listen && !agentSheet
+      ) {
+        guard !handedOffToMiniPlayer, !InAppMiniPlayer.shared.owns(model.engine) else { return }
         if AgentAppBridge.shared.activeVideoContext?.model === model {
           AgentAppBridge.shared.activeVideoContext = nil
         }

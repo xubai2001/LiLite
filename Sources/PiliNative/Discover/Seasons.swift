@@ -83,6 +83,9 @@ struct EpisodePlayer: View {
   var season: SeasonInfo? = nil
   @State private var loadedSeason: SeasonInfo?
   @State private var playbackOptions = false
+  @State private var pendingMoreAction: (@MainActor () -> Void)?
+  @State private var handedOffToMiniPlayer = false
+  @Environment(\.dismiss) private var dismissPage
   @State private var bulletSettings = false
   @State private var listening = false
   @State private var listenTransfer: UUID?
@@ -253,7 +256,16 @@ struct EpisodePlayer: View {
   }
   /// What the 更多 sheet (the video page's) can open for an episode.
   private func optionActions(_ episode: SeasonInfo.Episode) -> ArchiveMoreActions {
-    var a = ArchiveMoreActions(cid: episode.cid)
+    let castTarget: CastSubject? = (!course && episode.canRequestPlayback && !episode.preview && !model.isPreview)
+      ? .episode(id: episode.id, cid: episode.cid, title: episode.label, quality: model.quality)
+      : nil
+    var a = ArchiveMoreActions(
+      cid: episode.cid,
+      coverURL: episode.cover.flatMap(httpsURL),
+      castSubject: castTarget,
+      danmakuSnapshot: { bulletInspector.snapshot?() ?? [] },
+      afterDismiss: { action in pendingMoreAction = action }
+    )
     if episode.canRequestPlayback {
       let show = seasonTitle ?? (season ?? loadedSeason)?.title
       a.listen = {
@@ -265,6 +277,17 @@ struct EpisodePlayer: View {
         listening = true
       }
       a.enqueue = { ListenQueue.shared.add(ListenTrack(episode, course: course, show: show, origin: listenOrigin)) }
+      a.inAppMiniWindow = {
+        handedOffToMiniPlayer = true
+        let link: SharedLink = course ? .course(episode.id, true) : .episode(episode.id)
+        InAppMiniPlayer.shared.present(
+          model: model,
+          title: episode.label,
+          cover: episode.cover.flatMap(httpsURL),
+          restoreLink: link
+        )
+        dismissPage()
+      }
     }
     a.danmakuSettings = { bulletSettings = true }
     a.reload = { reload += 1 }
@@ -466,7 +489,12 @@ struct EpisodePlayer: View {
           ? nil : .init(bvid: episode.bvid, aid: episode.aid, episode: episode.id, copyright: 1))
     }
     .mediaMomentSheet($sharingMoment)
-    .piliSheet(isPresented: $playbackOptions) { ArchivePlaybackOptions(model: model, actions: optionActions(episode)) }
+    .piliSheet(isPresented: $playbackOptions, onDismiss: {
+      if let pending = pendingMoreAction {
+        pendingMoreAction = nil
+        pending()
+      }
+    }) { ArchivePlaybackOptions(model: model, actions: optionActions(episode)) }
     .piliSheet(isPresented: $bulletSettings) {
       PiliNavigationStack {
         DanmakuStylePanel().toolbar { Button("完成") { bulletSettings = false } }
@@ -494,7 +522,16 @@ struct EpisodePlayer: View {
         loadedSeason = s
       }
     }
+    .onAppear {
+      if InAppMiniPlayer.shared.isActive { InAppMiniPlayer.shared.dismiss() }
+    }
     .modifier(VideoPageAppearance()).modifier(PlaybackEdgeInsets())
-    .videoPageNavigation(stopOnDisappear: !theater) { model.leavePlaybackPage() }
+    .videoPageNavigation(
+      player: model.engine,
+      stopOnDisappear: !handedOffToMiniPlayer && !theater && !playbackOptions && !bulletSettings && !listening
+    ) {
+      guard !handedOffToMiniPlayer, !InAppMiniPlayer.shared.owns(model.engine) else { return }
+      model.leavePlaybackPage()
+    }
   }
 }

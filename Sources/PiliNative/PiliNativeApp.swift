@@ -38,6 +38,9 @@ import SwiftUI
           accounts.state.active
         )
         .piliToastHost()
+        .piliMiniPlayerHost { link in
+          incoming[active] = IncomingRoute(link: link)
+        }
         .task(id: "\(accounts.state.active ?? ""):\(phase == .active):\(autoVipExperience)") {
           if phase == .active, autoVipExperience {
             await VipExperienceCoordinator.shared.run(account: accounts.state.active)

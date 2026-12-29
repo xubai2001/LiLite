@@ -25,6 +25,40 @@ import UIKit
   /// The page still on its way open. Its push is long over for UIKit (see
   /// `CardZoomTransition.open`), so another transition can begin under it at any time.
   fileprivate static var opening: CardZoomTransition?
+  /// Optional audio/dismiss progress listeners registered by video pages keyed weakly by VC.
+  private final class PopListener: NSObject {
+    let onProgress: (CGFloat) -> Void
+    let onEnd: (Bool) -> Void
+    init(onProgress: @escaping (CGFloat) -> Void, onEnd: @escaping (Bool) -> Void) {
+      self.onProgress = onProgress
+      self.onEnd = onEnd
+    }
+  }
+  private static let popListeners = NSMapTable<UIViewController, PopListener>.weakToStrongObjects()
+
+  static func registerPopListener(
+    for page: UIViewController,
+    onProgress: @escaping (CGFloat) -> Void,
+    onEnd: @escaping (Bool) -> Void
+  ) {
+    popListeners.setObject(PopListener(onProgress: onProgress, onEnd: onEnd), forKey: page)
+  }
+  static func removePopListener(for page: UIViewController) {
+    popListeners.removeObject(forKey: page)
+  }
+  fileprivate static func notifyPopProgress(_ progress: CGFloat, for page: UIViewController?) {
+    guard let page else { return }
+    popListeners.object(forKey: page)?.onProgress(progress)
+  }
+  fileprivate static func notifyPopEnd(finished: Bool, for page: UIViewController?) {
+    guard let page else { return }
+    popListeners.object(forKey: page)?.onEnd(finished)
+  }
+  static func clearTouch() { touch = nil }
+  fileprivate static func clearOrigin(for page: UIViewController) {
+    origins.removeObject(forKey: page)
+    systemPages.remove(page)
+  }
 
   private static var observingLifecycle = false
   static func watch(_ window: UIWindow?) {
@@ -49,7 +83,8 @@ import UIKit
     guard let touch, ProcessInfo.processInfo.systemUptime - touch.time < 1.5 else { return nil }
     var card: (view: CardZoomMarkerView, frame: CGRect)?
     for marker in markers.allObjects where marker.role == .card {
-      guard let frame = marker.windowFrame, frame.width >= 44, frame.height >= 30, frame.contains(touch.point)
+      guard let window = marker.window, !CardZoomExclusion.covers(touch.point, in: window),
+        let frame = marker.windowFrame, frame.width >= 44, frame.height >= 30, frame.contains(touch.point)
       else { continue }
       if card.map({ frame.width * frame.height < $0.frame.width * $0.frame.height }) ?? true { card = (marker, frame) }
     }
@@ -78,15 +113,20 @@ import UIKit
   }
   /// For a page that was opened from a card: the animator that shrinks it back into that card.
   static func popAnimator(from page: UIViewController) -> UIViewControllerAnimatedTransitioning? {
+    touch = nil
     guard let origin = origins.object(forKey: page) else { return nil }
     if UIAccessibility.isReduceMotionEnabled { return CardZoomFade(opening: false) }
-    return CardZoomTransition(origin: origin, opening: false)
+    let transition = CardZoomTransition(origin: origin, opening: false)
+    transition.closingPage = page
+    return transition
   }
   /// The same way back, carried by a finger that went down at `touch` (in the navigation
   /// controller's view): feed it with `drag` and `end`.
   static func interactivePop(from page: UIViewController, touch: CGPoint, rtl: Bool) -> CardZoomTransition? {
+    self.touch = nil
     guard !UIAccessibility.isReduceMotionEnabled, let origin = origins.object(forKey: page) else { return nil }
     let transition = CardZoomTransition(origin: origin, opening: false)
+    transition.closingPage = page
     transition.touch = touch
     transition.direction = rtl ? -1 : 1
     return transition
@@ -199,7 +239,9 @@ private final class TouchWatch: UIGestureRecognizer {
   }
   override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
     if let t = touches.first, let window = view as? UIWindow {
-      CardZoom.touched(Self.floating(t.view, in: window) ? nil : t.location(in: window))
+      let point = t.location(in: window)
+      let blocked = Self.floating(t.view, in: window) || CardZoomExclusion.covers(point, in: window)
+      CardZoom.touched(blocked ? nil : point)
     }
     state = .failed
   }
@@ -335,6 +377,36 @@ extension View {
   /// Where a page receives the picture of the card that opened it (a player, a banner).
   func cardZoomHero() -> some View {
     background { CardZoomMarker(role: .hero).allowsHitTesting(false) }
+  }
+  /// Chrome lying over a feed (e.g. a frosted search header): touches here must never resolve to
+  /// a video card scrolled underneath it.
+  func cardZoomExcluded() -> some View {
+    background { CardZoomExclusion().allowsHitTesting(false).accessibilityHidden(true) }
+  }
+}
+
+private struct CardZoomExclusion: UIViewRepresentable {
+  @MainActor private static let markers = NSHashTable<Marker>.weakObjects()
+  @MainActor static func covers(_ point: CGPoint, in window: UIWindow) -> Bool {
+    markers.allObjects.contains { marker in
+      guard marker.window === window, !marker.isHidden, marker.alpha > 0.01 else { return false }
+      let frame = marker.convert(marker.bounds, to: window)
+      return frame.width >= 1 && frame.height >= 1 && frame.contains(point)
+    }
+  }
+  func makeUIView(context: Context) -> Marker { Marker() }
+  func updateUIView(_ view: Marker, context: Context) {}
+  final class Marker: UIView {
+    override init(frame: CGRect) {
+      super.init(frame: frame)
+      isUserInteractionEnabled = false
+      isAccessibilityElement = false
+    }
+    required init?(coder: NSCoder) { nil }
+    override func didMoveToWindow() {
+      super.didMoveToWindow()
+      if window != nil { CardZoomExclusion.markers.add(self) } else { CardZoomExclusion.markers.remove(self) }
+    }
   }
 }
 
@@ -626,7 +698,15 @@ private struct ZoomSpring {
       floor.removeFromSuperview()
       under.removeFromSuperview()
     } else {
-      if front { ground.insertSubview(page, aboveSubview: stage) } else { ground.insertSubview(page, at: 0) }
+      if front {
+        page.alpha = 1
+        ground.insertSubview(page, aboveSubview: stage)
+      } else {
+        // Keep the popped page transparent while UIKit removes it so an immediate next push
+        // (e.g. tapping Search right after exiting a video) can never flash a stale frame.
+        page.alpha = 0
+        ground.insertSubview(page, at: 0)
+      }
       // The container may have been resized meanwhile (a turned device).
       page.frame = size == ground.bounds.size ? home : ground.bounds
       under.transform = underTransform
@@ -697,6 +777,7 @@ private struct ZoomSpring {
   UIViewControllerInteractiveTransitioning {
   private let origin: CardZoomOrigin
   private let opening: Bool
+  fileprivate weak var closingPage: UIViewController?
   fileprivate var touch = CGPoint.zero
   fileprivate var direction: CGFloat = 1
   private var scene: ZoomScene?
@@ -932,12 +1013,14 @@ private struct ZoomSpring {
     scene.apply(next.pose)
     held = next.pose
     context?.updateInteractiveTransition(next.progress)
+    CardZoom.notifyPopProgress(next.progress, for: closingPage)
   }
   /// The finger has lifted, moving at `velocity`: on into the card, or back out to the screen.
   func end(finish through: Bool, velocity: CGPoint) {
     guard let scene else { lifted = (through, velocity); return }
     guard !settling else { return }
     settling = true
+    CardZoom.notifyPopEnd(finished: through, for: closingPage)
     let start = held ?? scene.open
     if through {
       context?.finishInteractiveTransition()
@@ -975,6 +1058,11 @@ private struct ZoomSpring {
     self.scene = nil
     context = nil
     motion = nil
+    let poppedPage = closingPage ?? ctx.viewController(forKey: .from)
+    if completed, let poppedPage {
+      CardZoom.clearOrigin(for: poppedPage)
+      CardZoom.clearTouch()
+    }
     scene.restore(front: !completed)
     if !completed { ctx.view(forKey: .to)?.removeFromSuperview() }
     ctx.completeTransition(completed)

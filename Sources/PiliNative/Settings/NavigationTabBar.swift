@@ -29,34 +29,122 @@ struct NavigationTabBarProbe: UIViewControllerRepresentable {
     override func viewDidAppear(_ animated: Bool) {
       super.viewDidAppear(animated)
       settle()
-      if let nav = navigationController, let root = nav.viewControllers.first, nav.topViewController === root {
-        _ = shelf(on: root)
-      }
     }
-    /// A plain view on the root page that holds the bar's picture. SwiftUI's hosting view logs a
-    /// fault, with a backtrace, for every subview added to it directly (52 ms on the main thread
-    /// at the start of a swipe back): the shelf is added once while the page is at rest.
-    private weak var shelfView: UIView?
-    private func shelf(on root: UIViewController) -> UIView? {
-      guard let page = root.viewIfLoaded else { return nil }
-      if let shelfView, shelfView.superview === page { return shelfView }
-      let shelf = UIView(frame: .zero)
-      shelf.isUserInteractionEnabled = false
-      shelf.accessibilityElementsHidden = true
-      page.addSubview(shelf)
-      shelfView = shelf
-      return shelf
+
+    private var isRevealing = false
+    private var revealedTicket = -1
+
+    private static func isInSelectedTab(_ nav: UINavigationController, of tabs: UITabBarController) -> Bool {
+      guard let selected = tabs.selectedViewController else { return true }
+      var current: UIViewController? = nav
+      while let vc = current {
+        if vc === selected { return true }
+        current = vc.parent
+      }
+      return false
+    }
+
+    private static func resetBarTransforms(_ view: UIView) {
+      if view.transform != .identity { view.transform = .identity }
+      for sub in view.subviews { resetBarTransforms(sub) }
+    }
+
+    private static func stripBarAnimations(_ view: UIView) {
+      view.layer.removeAllAnimations()
+      if let sublayers = view.layer.sublayers {
+        for layer in sublayers { layer.removeAllAnimations() }
+      }
+      for sub in view.subviews { stripBarAnimations(sub) }
+    }
+
+    private func revealTabBarCleanly(
+      tabs: UITabBarController, nav: UINavigationController, root: UIViewController,
+      ticket: Int, animateFade: Bool
+    ) {
+      let bar = tabs.tabBar
+      let alreadyVisible: Bool
+      if #available(iOS 18, *) {
+        alreadyVisible = !tabs.isTabBarHidden && !bar.isHidden && bar.alpha > 0.95
+      } else {
+        alreadyVisible = !bar.isHidden && bar.alpha > 0.95
+      }
+      if alreadyVisible {
+        isRevealing = false
+        changed(false)
+        return
+      }
+      isRevealing = true
+      // Step 1: Unhide UIKit's tab bar and synchronize SwiftUI's toolbar visibility while
+      // `bar.alpha == 0`. Keeping `tabBarMinimizeBehavior = .never` on arrival prevents iOS 26
+      // from laying out a minimized left-edge orb over a scrolled-down ProfileView ("我的").
+      UIView.performWithoutAnimation {
+        bar.alpha = 0
+        Self.resetBarTransforms(bar)
+        if tabs.tabBarMinimizeBehavior != .never {
+          tabs.tabBarMinimizeBehavior = .never
+        }
+        if #available(iOS 18, *), tabs.isTabBarHidden {
+          tabs.setTabBarHidden(false, animated: false)
+        }
+        tabs.view.setNeedsLayout()
+        tabs.view.layoutIfNeeded()
+        bar.setNeedsLayout()
+        bar.layoutIfNeeded()
+        Self.stripBarAnimations(bar)
+      }
+      changed(false)
+
+      // Step 2: Wait one RunLoop turn so SwiftUI's `.toolbar(.visible, for: .tabBar)` pass and
+      // iOS 26's Liquid Glass selection lens settle onto the active tab while `bar.alpha == 0`,
+      // then strip any implicit selection-orb jump and fade the settled Dock cleanly into view.
+      DispatchQueue.main.async { [weak self, weak tabs, weak nav, weak root] in
+        guard let self else { return }
+        guard let tabs, let nav, let root, self.generation == ticket,
+          nav.topViewController === root, Self.isInSelectedTab(nav, of: tabs)
+        else {
+          self.isRevealing = false
+          return
+        }
+        let bar = tabs.tabBar
+        UIView.performWithoutAnimation {
+          Self.resetBarTransforms(bar)
+          bar.setNeedsLayout()
+          bar.layoutIfNeeded()
+          Self.stripBarAnimations(bar)
+        }
+        if animateFade && !UIAccessibility.isReduceMotionEnabled {
+          UIView.animate(
+            withDuration: 0.18,
+            delay: 0,
+            options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState]
+          ) {
+            bar.alpha = 1
+          } completion: { [weak self] _ in
+            if self?.generation == ticket { self?.isRevealing = false }
+          }
+        } else {
+          bar.alpha = 1
+          self.isRevealing = false
+        }
+      }
     }
 
     private func observe() {
       guard let nav = navigationController, let tabs = nav.tabBarController,
         let root = nav.viewControllers.first else { return }
+      guard Self.isInSelectedTab(nav, of: tabs) else { return }
       generation &+= 1
       let ticket = generation
+      isRevealing = false
       let bar = tabs.tabBar
       guard let transition = nav.transitionCoordinator else {
-        bar.alpha = 1
-        publish(nav.topViewController !== root, ticket: ticket)
+        let hidden = nav.topViewController !== root
+        if hidden {
+          bar.alpha = 0
+          changed(true)
+        } else {
+          revealTabBarCleanly(tabs: tabs, nav: nav, root: root, ticket: ticket, animateFade: false)
+        }
         return
       }
       // A modal presentation is not a push and must not change the underlying tab bar.
@@ -65,115 +153,87 @@ struct NavigationTabBarProbe: UIViewControllerRepresentable {
         nav.viewControllers.contains(where: { $0 === candidate }) ? candidate : nil
       } ?? nav.topViewController
       let hide = target !== root
-      let leavingRoot = hide && transition.viewController(forKey: .from) === root
-      // The bar belongs to the root page, as in the official client: while a page opens over the
-      // root or closes back onto it, the bar is a picture on the root page, so the other page
-      // covers and uncovers it like the rest of the root page (sliding in over it, or growing out
-      // of a card and shrinking back into it). The real bar's hidden state (SwiftUI's toolbar,
-      // which resizes both pages) changes only before or after the transition, under the picture.
-      if leavingRoot, keepGhost(of: bar, in: tabs), let picture = pinGhost(on: root, nav: nav, tabs: tabs) {
-        bar.alpha = 0
-        transition.animate(alongsideTransition: nil) { [weak self, weak nav] _ in
-          picture.removeFromSuperview()
-          guard let self, let nav, self.generation == ticket else { return }
-          let hidden = nav.topViewController !== nav.viewControllers.first
-          if !hidden { bar.alpha = 1 }
-          self.publish(hidden, ticket: ticket)
-        }
-        return
-      }
-      if !hide, let picture = pinGhost(on: root, nav: nav, tabs: tabs) {
-        // Lift the picture once the real bar is drawn in its place.
-        let lift = { DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { picture.removeFromSuperview() } }
-        transition.animate(alongsideTransition: nil) { [weak self, weak nav] context in
-          guard let self, let nav, self.generation == ticket else { lift(); return }
-          let hidden = nav.topViewController !== nav.viewControllers.first
-          guard !hidden, !context.isCancelled else {
-            // Swipe called off: the picture waits for the next way back.
-            picture.removeFromSuperview()
-            self.publish(true, ticket: ticket)
-            return
-          }
-          self.ghost = nil
-          bar.alpha = 1
-          if #available(iOS 18, *) { tabs.setTabBarHidden(false, animated: false) }
-          self.changed(false)
-          lift()
-        }
-        return
-      }
-      if transition.initiallyInteractive {
-        // Changing SwiftUI toolbar visibility resizes both hosting controllers and their
-        // pagers. Keep that layout stable until the system finishes or cancels the swipe.
-        transition.animate(alongsideTransition: hide ? { _ in bar.alpha = 0 } : nil) { [weak self, weak nav] _ in
-          guard let self, let nav, self.generation == ticket else { return }
-          let hidden = nav.topViewController !== nav.viewControllers.first
-          bar.alpha = hidden ? 0 : 1
-          self.publish(hidden, ticket: ticket)
-        }
-        return
-      }
+
       if hide {
-        // Push (or pop between two pushed pages): fade the bar out with the transition and only
-        // commit the hidden state once it has finished, so nothing pops at the start.
+        // Push (or transition between two pushed pages): fade the bar out smoothly alongside the
+        // transition and commit the hidden state only once the pushed page covers the screen,
+        // avoiding any safe-area jump or opaque Liquid Glass snapshot artifact.
         transition.animate(alongsideTransition: { _ in bar.alpha = 0 }) { [weak self, weak nav] context in
+          guard let self, let nav, let tabs = nav.tabBarController, self.generation == ticket else { return }
+          let hidden = nav.topViewController !== nav.viewControllers.first
+          if context.isCancelled && !hidden {
+            self.revealTabBarCleanly(tabs: tabs, nav: nav, root: root, ticket: ticket, animateFade: false)
+          } else {
+            bar.alpha = hidden ? 0 : 1
+            self.changed(hidden)
+          }
+        }
+        return
+      }
+
+      // Pop back to root: reveal the real Liquid Glass Dock cleanly without stale ghost bitmaps.
+      let triggerReveal: @MainActor (Bool) -> Void = { [weak self, weak nav, weak root] animateFade in
+        guard let self, let nav, let root, let tabs = nav.tabBarController,
+          self.revealedTicket != ticket, self.generation == ticket else { return }
+        self.revealedTicket = ticket
+        self.revealTabBarCleanly(tabs: tabs, nav: nav, root: root, ticket: ticket, animateFade: animateFade)
+      }
+
+      if transition.initiallyInteractive {
+        // Keep safe areas stable while the finger is still dragging; the instant the user lifts
+        // their finger to commit the pop, prepare and smoothly fade in the settled Dock while
+        // the outgoing page finishes sliding off-screen.
+        transition.notifyWhenInteractionChanges { context in
+          guard !context.isCancelled else { return }
+          triggerReveal(true)
+        }
+        transition.animate(alongsideTransition: nil) { [weak self, weak nav] context in
           guard let self, let nav, self.generation == ticket else { return }
           let hidden = nav.topViewController !== nav.viewControllers.first
-          if context.isCancelled && !hidden { bar.alpha = 1 }
-          self.publish(hidden, ticket: ticket)
+          if hidden || context.isCancelled {
+            bar.alpha = 0
+            if #available(iOS 18, *), let tabs = nav.tabBarController, !tabs.isTabBarHidden {
+              UIView.performWithoutAnimation { tabs.setTabBarHidden(true, animated: false) }
+            }
+            self.changed(true)
+          } else {
+            triggerReveal(true)
+          }
         }
       } else {
-        // Pop back to the root: make the bar present but transparent, then let its opacity follow
-        // the interactive gesture. A cancelled swipe fades it back out and keeps it hidden.
-        bar.alpha = 0
-        publish(false, ticket: ticket)
-        transition.animate(alongsideTransition: { _ in bar.alpha = 1 }) { [weak self, weak nav] context in
+        // Non-interactive pop (Back tap): prepare and fade the real Dock in during the pop itself
+        // so the bottom area never turns into an empty gray bar waiting for completion.
+        triggerReveal(true)
+        transition.animate(alongsideTransition: nil) { [weak self, weak nav] context in
           guard let self, let nav, self.generation == ticket else { return }
           let hidden = nav.topViewController !== nav.viewControllers.first
-          bar.alpha = hidden ? 0 : 1
-          self.publish(hidden, ticket: ticket)
+          if hidden || context.isCancelled {
+            bar.alpha = 0
+            if #available(iOS 18, *), let tabs = nav.tabBarController, !tabs.isTabBarHidden {
+              UIView.performWithoutAnimation { tabs.setTabBarHidden(true, animated: false) }
+            }
+            self.changed(true)
+          }
         }
       }
     }
-    /// A picture of the bar as the root page left it, where it sat in the tab controller, and the
-    /// controller's size then (a turned device invalidates it).
-    private var ghost: (view: UIView, frame: CGRect, size: CGSize)?
-    private func keepGhost(of bar: UITabBar, in tabs: UITabBarController) -> Bool {
-      ghost?.view.removeFromSuperview()
-      ghost = nil
-      guard bar.window != nil, !bar.isHidden, bar.alpha > 0.5, bar.bounds.width > 0 else { return false }
-      let frame = bar.convert(bar.bounds, to: tabs.view)
-      // The screen there, not the bar alone: the bar's glass is drawn from what lies behind it,
-      // which a picture of the bar on its own leaves out (it came out see-through).
-      guard let picture = tabs.view.resizableSnapshotView(from: frame, afterScreenUpdates: false, withCapInsets: .zero)
-      else { return false }
-      picture.isUserInteractionEnabled = false
-      ghost = (picture, frame, tabs.view.bounds.size)
-      return true
-    }
-    /// Puts the picture on the root page, where the bar sits once the page is in place.
-    private func pinGhost(on root: UIViewController, nav: UINavigationController, tabs: UITabBarController) -> UIView? {
-      guard let ghost, ghost.size == tabs.view.bounds.size, let page = root.viewIfLoaded,
-        let shelf = shelf(on: root) else { return nil }
-      // Above the page's own content, which SwiftUI may have added since.
-      page.bringSubviewToFront(shelf)
-      shelf.frame = CGRect(origin: .zero, size: .zero)
-      let origin = tabs.view.convert(CGPoint.zero, from: nav.view)
-      ghost.view.frame = ghost.frame.offsetBy(dx: -origin.x, dy: -origin.y)
-      shelf.addSubview(ghost.view)
-      return ghost.view
-    }
+
     private func settle() {
-      guard let nav = navigationController, let tabs = nav.tabBarController else { return }
-      generation &+= 1
-      let hidden = nav.topViewController !== nav.viewControllers.first
-      if !hidden { tabs.tabBar.alpha = 1 }
-      publish(hidden, ticket: generation)
-    }
-    private func publish(_ hidden: Bool, ticket: Int) {
-      DispatchQueue.main.async { [weak self] in
-        guard let self, self.generation == ticket else { return }
-        self.changed(hidden)
+      guard let nav = navigationController, let tabs = nav.tabBarController,
+        let root = nav.viewControllers.first else { return }
+      guard Self.isInSelectedTab(nav, of: tabs) else { return }
+      // Never bump `generation` while a navigation transition is still in flight; doing so
+      // cancelled the active transition coordinator completion and delayed Dock restoration.
+      guard nav.transitionCoordinator == nil else { return }
+      let hidden = nav.topViewController !== root
+      if hidden {
+        generation &+= 1
+        isRevealing = false
+        tabs.tabBar.alpha = 0
+        changed(true)
+      } else if !isRevealing {
+        generation &+= 1
+        revealTabBarCleanly(tabs: tabs, nav: nav, root: root, ticket: generation, animateFade: false)
       }
     }
   }

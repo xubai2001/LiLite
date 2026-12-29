@@ -23,7 +23,14 @@ final class MPVRenderer: @unchecked Sendable {
   private var pipFBO: GLuint = 0
   private var frames: MPVPiPFrames?
   private var reportedFrameGeneration: UUID?
+  private let frameCounterLock = NSLock()
+  private var presentedFrames: UInt64 = 0
   var onFirstFrameRendered: ((UUID) -> Void)?
+  var presentedFrameCount: UInt64 {
+    frameCounterLock.lock()
+    defer { frameCounterLock.unlock() }
+    return presentedFrames
+  }
   private final class Surface {
     let layer: CAEAGLLayer
     var fbo: GLuint = 0
@@ -217,11 +224,15 @@ final class MPVRenderer: @unchecked Sendable {
       else { pili_mpv_skip_render(context) }
     }
     mpv_render_context_report_swap(context)
-    if presentedAny && (hasNewFrame || force), let activeGen = core.activeRenderableGeneration(),
-       reportedFrameGeneration != activeGen {
-      reportedFrameGeneration = activeGen
-      let callback = onFirstFrameRendered
-      DispatchQueue.main.async { callback?(activeGen) }
+    if presentedAny && (hasNewFrame || force) {
+      frameCounterLock.lock()
+      presentedFrames &+= 1
+      frameCounterLock.unlock()
+      if let activeGen = core.activeRenderableGeneration(), reportedFrameGeneration != activeGen {
+        reportedFrameGeneration = activeGen
+        let callback = onFirstFrameRendered
+        DispatchQueue.main.async { callback?(activeGen) }
+      }
     }
   }
   private func feed(_ surface: Surface?, force: Bool) {
@@ -328,11 +339,23 @@ final class MPVRenderer: @unchecked Sendable {
         guard !pageReleased else { return }
         _ = initialize()
       } else if !blocked && !suspended {
-        // Returning to foreground from non-PiP background: GL context & FBOs are already warm.
-        // Do not force-draw yet; mpv will push the next synced frame naturally.
+        // Returning to foreground from non-PiP background: flush evicted CVOpenGLESTextureCache
+        // entries, mark CAEAGLLayer FBOs dirty so storage is cleanly re-bound if iOS purged GPU
+        // backing while other apps ran, and poke the update source so libmpv's advanced-control
+        // callback never stays stuck waiting on a frame update skipped while backgrounded.
         if context == nil && !pageReleased {
           _ = initialize()
+        } else if !pageReleased, let gl, EAGLContext.setCurrent(gl) {
+          defer { EAGLContext.setCurrent(nil) }
+          if let textureCache {
+            CVOpenGLESTextureCacheFlush(textureCache, 0)
+          }
+          for surface in surfaces.values {
+            surface.dirty = true
+            surface.complete = false
+          }
         }
+        updates?.add(data: 1)
       }
     }
     if value && wait {
@@ -580,9 +603,17 @@ struct MPVVideoView: UIViewRepresentable {
       }
       if let window, !attached {
         attached = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        drawable.isHidden = false
+        CATransaction.commit()
         player?.preparePiP(in: window)
         renderer.attach(id, layer: drawable)
       } else if window != nil {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        drawable.isHidden = false
+        CATransaction.commit()
         // Back in a window while still attached (handed between views): its storage is taken
         // again from the layer at its next layout rather than trusted.
         lastSize = .zero
@@ -626,6 +657,13 @@ struct MPVVideoView: UIViewRepresentable {
       self.gravity = gravity
       setNeedsLayout()
     }
-    func disconnect() { if attached { attached = false; renderer.detach(id) } }
+    func disconnect() {
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      drawable.isHidden = true
+      drawable.contents = nil
+      CATransaction.commit()
+      if attached { attached = false; renderer.detach(id) }
+    }
   }
 }

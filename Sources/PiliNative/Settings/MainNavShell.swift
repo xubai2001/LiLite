@@ -171,6 +171,7 @@ struct HomeChannelTopAction: Equatable {
 
   static func expand(_ tabs: UITabBarController, reduce: Bool) {
     guard tabs.tabBarMinimizeBehavior != .never else { return }
+    if #available(iOS 18, *), tabs.isTabBarHidden { return }
     generation &+= 1
     let ticket = generation
     let bar = tabs.tabBar
@@ -398,17 +399,20 @@ struct HomeChannelTopAction: Equatable {
   func mount(_ view: UIView, for tab: MainTab) { mounted[tab] = WeakView(view) }
   func show(_ t: MainTab, _ token: UUID) {
     owners[t] = token
+    let returningToRoot = visible[t] == false
     if visible[t] != true { visible[t] = true }
-    if active == t { reset() }
+    if active == t { reset(keepExpanded: returningToRoot) }
   }
   func leave(_ t: MainTab, _ token: UUID) {
     guard owners[t] == token else { return }
     visible[t] = false
   }
-  func reset() {
+  func reset(keepExpanded: Bool = false) {
     if fraction != 1 { fraction = 1 }
     dockTravel = 0
-    dockExpanded = false
+    // Keep the iOS 26 Dock expanded when returning to a tab root (e.g. popping back from Settings
+    // to a scrolled-down "我的" page), re-arming minimize-on-scroll on the next downward scroll.
+    dockExpanded = keepExpanded && collapseBottom
     DockExpandAnimator.cancelPending()
     syncDockBehavior()
   }

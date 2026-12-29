@@ -126,6 +126,9 @@ final class FeedModel {
 /// re-render of this view used to rebuild every visible card, several times a frame while the
 /// tab bar animated.
 struct FeedView: View {
+  private struct HomeSearchRoute: Hashable {
+    let hint: String
+  }
   @Environment(\.usesSystemSearchTab) private var systemSearch
   @EnvironmentObject private var accounts: AccountContext
   @AppStorage("search.defaultWord") private var useHint = false
@@ -133,7 +136,6 @@ struct FeedView: View {
   @State private var hintScope: String?
   @State private var hintRead: Date?
   @Environment(\.scenePhase) private var hintPhase
-  @State private var search = false
   @AppStorage(RecommendationRules.key) private var rules = Data()
   @AppStorage("feed.mobile") private var mobile = true
   @AppStorage(NavigationLayout.key) private var layoutData = Data()
@@ -211,6 +213,7 @@ struct FeedView: View {
           // under, instead of a band the feed stops at.
           .padding(.top, top)
           .background { FeedHeaderShade() }
+          .cardZoomExcluded()
           .zIndex(1)
           // Lay out the full exposed page once. The header and page then translate together.
           GeometryReader { viewport in
@@ -277,8 +280,11 @@ struct FeedView: View {
         }
       }
       // The original client opens search as a page with the field on top, not a sheet.
-      .navigationDestination(isPresented: $search) {
-        SearchView(initialHint: hint)
+      // Use a typed value destination alongside `Video.self` (instead of a separate `isPresented`
+      // destination) so SwiftUI's NavigationStack never flashes the previously popped video
+      // hosting controller when tapping Search right after exiting a video.
+      .navigationDestination(for: HomeSearchRoute.self) { route in
+        SearchView(initialHint: route.hint)
       }
       .piliTabRoot(.home)
       .navigationTitle("首页")
@@ -319,9 +325,7 @@ struct FeedView: View {
   }
   private var bellItem: some View { HomeBellItem() }
   private var searchEntry: some View {
-    Button {
-      search = true
-    } label: {
+    NavigationLink(value: HomeSearchRoute(hint: hint)) {
       HStack(spacing: 8) {
         Image(systemName: "magnifyingglass")
         Text(useHint && !hint.isEmpty ? hint : "搜索").lineLimit(1)
@@ -331,7 +335,9 @@ struct FeedView: View {
       .foregroundStyle(.secondary).padding(.horizontal, 14).frame(height: 44)
       .contentShape(Capsule())
       .piliGlass(in: Capsule(), interactive: true)
-    }.buttonStyle(.plain).accessibilityLabel("搜索")
+    }.buttonStyle(.plain)
+      .simultaneousGesture(TapGesture().onEnded { CardZoom.clearTouch() })
+      .accessibilityLabel("搜索")
   }
 }
 

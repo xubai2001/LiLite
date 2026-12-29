@@ -11,6 +11,19 @@ extension EnvironmentValues {
   }
 }
 
+private struct IncomingTabLinkDestination: ViewModifier {
+  let incoming: Binding<IncomingRoute?>?
+  @ViewBuilder func body(content: Content) -> some View {
+    if let incoming {
+      content.navigationDestination(item: incoming) { request in
+        LinkDestination(item: request.link)
+      }
+    } else {
+      content
+    }
+  }
+}
+
 struct PiliNavigationStack<Content: View>: View {
   private let content: Content
   @Environment(\.incomingTabLink) private var incoming
@@ -21,12 +34,14 @@ struct PiliNavigationStack<Content: View>: View {
   var body: some View {
     SwiftUI.NavigationStack {
       content
-        .navigationDestination(item: incoming ?? .constant(nil)) { request in
-          LinkDestination(item: request.link)
-        }
+        .modifier(IncomingTabLinkDestination(incoming: incoming))
         .background(MotionProbe().frame(width: 0, height: 0))
         .background(NavigationTabBarProbe { hidden in
-          if tabBarHidden != hidden { tabBarHidden = hidden }
+          if tabBarHidden != hidden {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { tabBarHidden = hidden }
+          }
         }.frame(width: 0, height: 0))
     }.toolbar(tabBarHidden || incoming?.wrappedValue != nil ? .hidden : .visible, for: .tabBar)
       .environment(\.cardZoom, cardZoomEnabled)

@@ -150,9 +150,11 @@ struct CastButton: View {
 struct CastView: View {
   let subject: CastSubject
   let player: (any PlaybackEngine)?
-  init(subject: CastSubject, player: (any PlaybackEngine)?) {
+  var embedded = false
+  init(subject: CastSubject, player: (any PlaybackEngine)?, embedded: Bool = false) {
     self.subject = subject
     self.player = player
+    self.embedded = embedded
   }
   @StateObject private var directory = CastDirectory()
   @ObservedObject private var cast = CastState.shared
@@ -305,7 +307,7 @@ struct CastView: View {
       }
       if working || cast.busy { ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear) }
     }.listStyle(.plain).navigationTitle("投屏").navigationBarTitleDisplayMode(.inline).toolbar {
-      ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } }
+      if !embedded { ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } } }
       ToolbarItemGroup(placement: .primaryAction) {
         Button { directory.search() } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("搜索")
         Menu {

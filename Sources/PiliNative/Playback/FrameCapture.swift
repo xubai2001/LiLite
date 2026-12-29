@@ -336,21 +336,42 @@ struct CaptureButton: View {
 }
 struct CapturePanel: View {
   let automatic: Bool
+  let embedded: Bool
   @State private var triggered = false
   @StateObject private var capture: FrameCapture
   @State private var gif = false
   @State private var length = 3
   @State private var fps = 10
   @Environment(\.dismiss) private var dismiss
-  init(_ p: any PlaybackEngine, automatic: Bool = false) {
+  init(_ p: any PlaybackEngine, automatic: Bool = false, embedded: Bool = false) {
     self.automatic = automatic
+    self.embedded = embedded
     _capture = StateObject(wrappedValue: FrameCapture(p))
   }
   /// The original captures first and shows the framed picture; a tap saves it. Here the
   /// preview leads, with 截图/动图 chips, the GIF length and rate inline, and 保存 / 分享.
-  var body: some View {
-    PiliNavigationStack {
-      ScrollView {
+  @ViewBuilder var body: some View {
+    if embedded {
+      content
+        .task { await startInitialCapture() }
+        .onDisappear { capture.close() }
+    } else {
+      PiliNavigationStack { content }
+        .task { await startInitialCapture() }
+        .onDisappear { capture.close() }
+    }
+  }
+  private func startInitialCapture() async {
+    capture.attach()
+    // Opening the panel takes the shot at once, like the original's 截图 button.
+    if !triggered {
+      triggered = true
+      try? await Task.sleep(for: .milliseconds(100))
+      if !Task.isCancelled { capture.capture(gif: false, length: 1, fps: 10) }
+    }
+  }
+  private var content: some View {
+    ScrollView {
         VStack(spacing: 16) {
           Group {
             if let file = capture.file {
@@ -402,16 +423,9 @@ struct CapturePanel: View {
         .padding(16)
       }
       .navigationTitle(gif ? "动图" : "截图").navigationBarTitleDisplayMode(.inline)
-      .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
-    }.task {
-      capture.attach()
-      // Opening the panel takes the shot at once, like the original's 截图 button.
-      if !triggered {
-        triggered = true
-        try? await Task.sleep(for: .milliseconds(100))
-        if !Task.isCancelled { capture.capture(gif: false, length: 1, fps: 10) }
+      .toolbar {
+        if !embedded { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
       }
-    }.onDisappear { capture.close() }
   }
   private func chipLabel(_ title: String, _ on: Bool) -> some View {
     Text(title).font(.subheadline.weight(on ? .semibold : .regular))

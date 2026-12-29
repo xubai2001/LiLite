@@ -207,6 +207,7 @@ struct SleepTimerButton: View {
 /// 额外等待视频播放完毕, and the action chips; the countdown sits at the title's right.
 struct SleepTimerForm: View {
   let live: Bool
+  var embedded = false
   @ObservedObject private var timer = PlaybackSleepTimer.shared
   @AppStorage("sleep.lastMinutes") private var chosen = 0
   @AppStorage("sleep.waitItem") private var wait = false
@@ -272,7 +273,7 @@ struct SleepTimerForm: View {
     .navigationTitle("定时关闭").navigationBarTitleDisplayMode(.inline)
     .toolbar {
       ToolbarItem(placement: .topBarTrailing) { countdown }
-      if panelClose == nil { ToolbarItem(placement: .topBarLeading) { Button("关闭") { dismiss() } } }
+      if panelClose == nil && !embedded { ToolbarItem(placement: .topBarLeading) { Button("关闭") { dismiss() } } }
     }
     .sheet(isPresented: $custom) {
       NavigationStack {

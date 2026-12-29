@@ -467,6 +467,13 @@ final class MPVCore: @unchecked Sendable {
       || lowerText.contains("error mapping frame")
       || lowerText.contains("failed to map frame")
       || lowerText.contains("no suitable hwdec")
+      || lowerText.contains("videotoolbox")
+      || lowerText.contains("-12903")
+      || lowerText.contains("invalid session")
+      || lowerText.contains("vtdecompressionsession")
+      || lowerText.contains("hardware decoding failed")
+      || lowerText.contains("failed to decode frame")
+      || lowerText.contains("error while decoding")
       || (isRenderPrefix && (lowerText.contains("unsupported format")
         || lowerText.contains("unsupported pixel format")))
     {

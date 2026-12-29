@@ -1030,6 +1030,10 @@ final class PlayerModel: ObservableObject {
           autoplay: self.wantsStart, volume: volume)
       } else { self.error = "播放失败：" + message }
     }
+    mpv.onStalledVideoReload = { [weak self] in
+      guard let self, self.itemStamp == stamp else { return }
+      Task { @MainActor in await self.reloadPlayback() }
+    }
     PlaybackSleepTimer.shared.offerVideo(mpv, item: item, autoplay: autoplay) { [weak self, weak item] in
       guard let self, let item, self.engine.playbackItem === item, self.itemStamp == stamp else { return }
       self.wantsStart = false
@@ -1364,7 +1368,9 @@ final class PlayerModel: ObservableObject {
       self.failedNotice = nil
     }
     avPlayer?.replaceCurrentItem(with: nil)
-    if let mpv = engine as? MPVPlayer { mpv.onUpdate = nil; mpv.onEnd = nil; mpv.onFailure = nil; mpv.stop() }
+    if let mpv = engine as? MPVPlayer {
+      mpv.onUpdate = nil; mpv.onEnd = nil; mpv.onFailure = nil; mpv.onStalledVideoReload = nil; mpv.stop()
+    }
     loader?.stop()
     loader = nil
   }
