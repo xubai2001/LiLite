@@ -1,5 +1,6 @@
 import SwiftUI
 import Observation
+import UIKit
 
 /// UIKit exposes neither the arm distance nor the resting position of UIRefreshControl.
 /// Observe the touched scroll view's own pan without taking its delegate or intercepting row taps.
@@ -25,11 +26,32 @@ struct NativePullRefresh: ViewModifier {
   @MainActor @Observable final class PullState {
     var progress = 0.0
     var working = false
+    var armed = false
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var stamp = UUID()
+    @ObservationIgnored private var prepared = false
+    @ObservationIgnored private let thresholdImpact = UIImpactFeedbackGenerator(style: .medium)
+    @ObservationIgnored private let triggerImpact = UIImpactFeedbackGenerator(style: .light)
     func drag(_ distance: Double, height: Double) {
       guard !working else { return }
-      let next = min(1, max(0, distance / InterfaceInteraction.refreshThreshold(height)))
+      let threshold = InterfaceInteraction.refreshThreshold(height)
+      if distance > 0, !prepared {
+        prepared = true
+        thresholdImpact.prepare()
+      } else if distance <= 0 {
+        prepared = false
+        if armed { armed = false }
+      }
+      if distance >= threshold {
+        if !armed {
+          armed = true
+          thresholdImpact.impactOccurred(intensity: 0.75)
+        }
+      } else if armed && distance < threshold * 0.85 {
+        armed = false
+        thresholdImpact.prepare()
+      }
+      let next = min(1, max(0, distance / threshold))
       if next == 0 || next == 1 || abs(next - progress) > 0.015 {
         if progress != next { progress = next }
       }
@@ -37,16 +59,29 @@ struct NativePullRefresh: ViewModifier {
     func release(_ distance: Double, height: Double, action: @escaping @MainActor () async -> Void)
     {
       guard !working else { return }
-      if distance >= InterfaceInteraction.refreshThreshold(height) {
-        start(action)
+      let threshold = InterfaceInteraction.refreshThreshold(height)
+      if distance >= threshold {
+        if !armed {
+          thresholdImpact.impactOccurred(intensity: 0.75)
+        }
+        armed = false
+        prepared = false
+        start(action, haptic: false)
       } else {
+        armed = false
+        prepared = false
         progress = 0
       }
     }
-    func start(_ action: @escaping @MainActor () async -> Void) {
+    func start(_ action: @escaping @MainActor () async -> Void, haptic: Bool = true) {
       guard !working else { return }
+      if haptic {
+        triggerImpact.impactOccurred(intensity: 0.9)
+      }
       working = true
       progress = 0
+      armed = false
+      prepared = false
       let id = UUID()
       stamp = id
       task = Task {
@@ -63,6 +98,8 @@ struct NativePullRefresh: ViewModifier {
       task = nil
       working = false
       progress = 0
+      armed = false
+      prepared = false
     }
   }
 }
@@ -79,6 +116,8 @@ private struct PullIndicator: View {
             .rotationEffect(.degrees(-90)).padding(7)
         }
       }.frame(width: 32, height: 32)
+        .scaleEffect(model.armed && !model.working ? 1.12 : 1.0)
+        .animation(.snappy(duration: 0.18), value: model.armed)
         .offset(y: model.working ? height : (height + 32) * model.progress - 32)
         .allowsHitTesting(false).accessibilityHidden(!model.working).accessibilityLabel("正在刷新")
     }

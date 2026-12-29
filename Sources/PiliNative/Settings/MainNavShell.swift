@@ -472,7 +472,10 @@ struct HomeChannelTopAction: Equatable {
     guard fraction != value else { return }
     withAnimation(reduce ? nil : .smooth(duration: 0.3)) { fraction = value }
   }
+  @ObservationIgnored private var lastTopUptime: TimeInterval = -Double.infinity
   func top(allowRefresh: Bool = true) {
+    let now = ProcessInfo.processInfo.systemUptime
+    guard now - lastTopUptime >= 0.25 else { return }
     guard visible[active] == true, let root = mounted[active]?.value, root.window != nil else {
       return
     }
@@ -483,13 +486,22 @@ struct HomeChannelTopAction: Equatable {
       }
       ?? NavScrollAttachment.primaryScroll(in: root)
     guard let s = scroll else { return }
+    lastTopUptime = now
     let leadingY = -s.adjustedContentInset.top
     let wasAtTop = s.contentOffset.y <= leadingY + 1
     s.setContentOffset(CGPoint(x: s.contentOffset.x, y: leadingY), animated: !reduce)
-    if allowRefresh, reselect.shouldRefresh(active, atTop: wasAtTop, now: ProcessInfo.processInfo.systemUptime) {
-      if !NativePullRefresh.repeatTab(on: s), let ui = s.refreshControl, !ui.isRefreshing {
+    var refreshed = false
+    if allowRefresh, reselect.shouldRefresh(active, atTop: wasAtTop, now: now) {
+      if NativePullRefresh.repeatTab(on: s) {
+        refreshed = true
+      } else if let ui = s.refreshControl, !ui.isRefreshing {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.9)
         ui.sendActions(for: .valueChanged)
+        refreshed = true
       }
+    }
+    if !refreshed && !wasAtTop {
+      UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.7)
     }
     reset()
   }
@@ -624,7 +636,7 @@ struct MainNavShell: View {
     .environment(\.openPersonalPage, personalPageAction)
     .onChange(of: incoming[active]?.id) { _, id in if id != nil { shortcut = nil } }
     .onChange(of: active, initial: true) { old, value in
-      if old != value, UserDefaults.standard.bool(forKey: "ui.tabHaptics") {
+      if old != value, UserDefaults.standard.object(forKey: "ui.tabHaptics") as? Bool ?? true {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
       }
       chrome.reselect = RootTabReselect()
@@ -660,11 +672,23 @@ struct MainNavShell: View {
         .presentationDragIndicator(.visible)
     }
   }
+  private var tabSelection: Binding<MainTab> {
+    Binding(
+      get: { active },
+      set: { next in
+        if next == active {
+          chrome.top()
+        } else {
+          active = next
+        }
+      }
+    )
+  }
   /// iOS 18+: `Tab` values with the search role (its own button) and the adaptive sidebar.
   /// iOS 17: the classic tab items, search last.
   @ViewBuilder private func tabs(collapseSearch: Bool) -> some View {
     if #available(iOS 18, *) {
-      TabView(selection: $active) {
+      TabView(selection: tabSelection) {
         ForEach(contentTabs) { tab in
           Tab(tab.title, systemImage: tab.icon, value: tab) {
             root(tab, collapseSearch: collapseSearch)
@@ -680,7 +704,7 @@ struct MainNavShell: View {
       // video) never re-evaluates the whole shell.
       .modifier(AdaptiveTabStyle(sidebar: sidebar, landscape: sidebar && WindowCanvas.shared.landscape))
     } else {
-      TabView(selection: $active) {
+      TabView(selection: tabSelection) {
         ForEach(contentTabs) { tab in
           root(tab, collapseSearch: collapseSearch)
             .tabItem { Label(tab.title, systemImage: tab.icon) }

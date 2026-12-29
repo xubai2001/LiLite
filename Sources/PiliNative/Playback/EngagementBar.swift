@@ -3,8 +3,11 @@ import UIKit
 
 @MainActor enum TouchFeedback {
   private static var gate = TouchPulseGate()
+  static var enabled: Bool {
+    UserDefaults.standard.object(forKey: "ui.haptics") as? Bool ?? true
+  }
   static func light() {
-    guard gate.claim(enabled: UserDefaults.standard.bool(forKey: "ui.haptics")) else { return }
+    guard gate.claim(enabled: enabled) else { return }
     UIImpactFeedbackGenerator(style: .light).impactOccurred()
     DispatchQueue.main.async { gate.nextTurn() }
   }

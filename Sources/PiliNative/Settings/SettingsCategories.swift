@@ -134,8 +134,8 @@ struct NavigationGestureSettingsPage: View {
   @AppStorage("agent.longPressTabBar") private var longPressTabBar = false
   @AppStorage("ui.topBarGradientBlur") private var topBarGradientBlur = false
   @AppStorage("reply.edgeDismiss") private var edgeDismiss = true
-  @AppStorage("ui.haptics") private var haptics = false
-  @AppStorage("ui.tabHaptics") private var tabHaptics = false
+  @AppStorage("ui.haptics") private var haptics = true
+  @AppStorage("ui.tabHaptics") private var tabHaptics = true
   @AppStorage("layout.cardZoomEnabled") private var cardZoomEnabled = true
   @AppStorage("web.external") private var webExternal = false
   @AppStorage(NavigationLayout.key) private var layoutData = Data()
@@ -202,7 +202,7 @@ struct NavigationGestureSettingsPage: View {
       } header: {
         Text("手势与触感")
       } footer: {
-        Text("点赞、发送等操作时轻微震动。")
+        Text("下拉刷新、点赞、发送等操作时轻微震动。")
       }
 
       Section {

@@ -84,7 +84,7 @@ PlayerPreferencePanel/画中画时暂停加载视频弹幕	pipNoDanmaku 当弹�
 PlayerPreferencePanel/续播上次观看的分 P	continuePlayingPart 显示继续播放分P提示	play.continuePart	true
 PlayerPreferencePanel/自动进入画中画	autoPiP 后台画中画 进入后台时以小窗形式（PiP）播放	play.autoPiP	false
 PlayerPreferencePanel/视频详情使用深色外观	darkVideoPage 视频播放页使用深色主题	detail.dark	false
-PlayerPreferencePanel/触感反馈	feedBackEnable 请确定手机设置中已开启震动反馈 震动反馈	ui.haptics	false
+PlayerPreferencePanel/触感反馈	feedBackEnable 请确定手机设置中已开启震动反馈 震动反馈	ui.haptics	true
 PlayerPreferencePanel/进入后台时继续播放	continuePlayInBackground 后台播放 进入后台时继续播放	play.background	false
 PlayerPreferencePanel/进入详情页自动播放	autoPlayEnable 自动播放 进入详情页自动播放	play.onEntry	true
 PlayerPreferencePanel/锁屏与控制中心播放控件	enableBackgroundPlay 后台音频服务 避免画中画没有播放暂停功能	play.systemMedia	true

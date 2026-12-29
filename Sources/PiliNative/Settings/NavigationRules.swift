@@ -13,7 +13,7 @@ enum NavigationHideMode: Int, Codable, CaseIterable, Identifiable {
 struct RootTabReselect {
   private var refreshed: TimeInterval?
   mutating func shouldRefresh(_ tab: MainTab, atTop: Bool, now: TimeInterval) -> Bool {
-    guard tab == .home || tab == .dynamics else { return false }
+    guard tab == .home || tab == .dynamics || tab == .mine else { return false }
     guard refreshed.map({ now >= $0 && now - $0 >= 0.6 }) ?? true else { return false }
     refreshed = now
     return true

@@ -144,7 +144,7 @@ struct PlayerPreferencePanel: View {
   @AppStorage(VideoTransport.backgroundKey) private var backgroundPlay = false
   @AppStorage(VideoTransport.bufferKey) private var networkBuffer = 16.0
   @AppStorage(VideoTransport.liveBufferKey) private var liveBuffer = 0.0
-  @AppStorage("ui.haptics") private var haptics = false
+  @AppStorage("ui.haptics") private var haptics = true
   @AppStorage("play.autoPiP") private var pip = false
   @AppStorage("theater.orientation") private var orientationPref: Int?
   private var orientation: Int { orientationPref ?? TheaterOrientation.defaultMode }

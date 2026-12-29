@@ -45,7 +45,6 @@ struct NativeTabReselect: UIViewControllerRepresentable {
       onTabBarController?(controller)
       var item: UIViewController = self
       while let parent = item.parent, parent !== controller { item = parent }
-      guard item.parent === controller else { return }
       if attached !== controller { detach(); attached = controller }
       TabDelegate.install(
         controller, token: token, item: item, tab: mainTab,
@@ -70,6 +69,7 @@ private final class TabDelegate: NSObject, UITabBarControllerDelegate, UIGesture
   }
   private var values: [UUID: Registration] = [:]
   private var pending = Set<MainTab>()
+  private var suppressedPopAt: TimeInterval = -Double.infinity
   static func install(_ controller: UITabBarController, token: UUID, item: UIViewController, tab: MainTab,
                       reselected: @escaping (MainTab) -> Void, onLongPress: (() -> Void)?) {
     let proxy: TabDelegate
@@ -125,16 +125,23 @@ private final class TabDelegate: NSObject, UITabBarControllerDelegate, UIGesture
     true
   }
   override func responds(to selector: Selector!) -> Bool {
-    if #available(iOS 18.0, *),
-      selector == #selector(UITabBarControllerDelegate.tabBarController(_:shouldSelectTab:)) {
-      // Do not make UIKit prefer the new callback when the original delegate only handles the old one.
-      return original?.responds(to: selector) == true
-    }
-    return super.responds(to: selector) || original?.responds(to: selector) == true
+    super.responds(to: selector) || original?.responds(to: selector) == true
   }
   override func forwardingTarget(for selector: Selector!) -> Any? {
     if original?.responds(to: selector) == true { return original }
     return super.forwardingTarget(for: selector)
+  }
+  private func isAtNavigationRoot(_ item: UIViewController?) -> Bool {
+    guard let item else { return true }
+    var queue: [UIViewController] = [item]
+    while !queue.isEmpty {
+      let vc = queue.removeFirst()
+      if let nav = vc as? UINavigationController, nav.viewControllers.count > 1 {
+        return false
+      }
+      queue.append(contentsOf: vc.children)
+    }
+    return true
   }
   func tabBarController(_ controller: UITabBarController, shouldSelect item: UIViewController) -> Bool {
     let repeated = controller.selectedViewController === item
@@ -143,32 +150,79 @@ private final class TabDelegate: NSObject, UITabBarControllerDelegate, UIGesture
     else if #available(iOS 18.0, *), let tab = controller.tabs.first(where: { $0.viewController === item }) {
       allowed = original?.tabBarController?(controller, shouldSelectTab: tab) ?? true
     } else { allowed = true }
-    if allowed && repeated { enqueue(item, in: controller) }
+    if allowed && repeated {
+      if isAtNavigationRoot(item) {
+        enqueue(item, title: nil, in: controller)
+      } else {
+        suppressedPopAt = ProcessInfo.processInfo.systemUptime
+      }
+    }
     return allowed
   }
   @available(iOS 18.0, *)
   func tabBarController(_ controller: UITabBarController, shouldSelectTab tab: UITab) -> Bool {
     let repeated = controller.selectedTab === tab
-    let item = controller.selectedViewController
+    let item = controller.selectedViewController ?? tab.viewController
     let allowed: Bool
-    if let decision = original?.tabBarController?(controller, shouldSelectTab: tab) { allowed = decision }
-    else if let target = tab.viewController {
+    if original?.responds(to: #selector(UITabBarControllerDelegate.tabBarController(_:shouldSelectTab:))) == true {
+      allowed = original?.tabBarController?(controller, shouldSelectTab: tab) ?? true
+    } else if let target = tab.viewController,
+      original?.responds(to: #selector(UITabBarControllerDelegate.tabBarController(_:shouldSelect:))) == true
+    {
       allowed = original?.tabBarController?(controller, shouldSelect: target) ?? true
     } else {
-      allowed = original?.responds(to: #selector(UITabBarControllerDelegate.tabBarController(_:shouldSelect:))) != true
+      allowed = true
     }
-    if allowed && repeated, let item { enqueue(item, in: controller) }
+    if allowed && repeated {
+      if isAtNavigationRoot(item) {
+        enqueue(item, title: tab.title, in: controller)
+      } else {
+        suppressedPopAt = ProcessInfo.processInfo.systemUptime
+      }
+    }
     return allowed
   }
-  private func enqueue(_ item: UIViewController, in controller: UITabBarController) {
-    guard let entry = values.first(where: { $0.value.item === item }),
+  @available(iOS 18.0, *)
+  func tabBarController(
+    _ controller: UITabBarController,
+    didSelectTab selectedTab: UITab,
+    previousTab: UITab?
+  ) {
+    if original?.responds(to: #selector(UITabBarControllerDelegate.tabBarController(_:didSelectTab:previousTab:))) == true {
+      original?.tabBarController?(controller, didSelectTab: selectedTab, previousTab: previousTab)
+    } else if let target = selectedTab.viewController {
+      original?.tabBarController?(controller, didSelect: target)
+    }
+    guard selectedTab === previousTab else { return }
+    guard ProcessInfo.processInfo.systemUptime - suppressedPopAt > 0.3 else { return }
+    let item = controller.selectedViewController ?? selectedTab.viewController
+    if isAtNavigationRoot(item) {
+      enqueue(item, title: selectedTab.title, in: controller)
+    }
+  }
+  private func matchEntry(item: UIViewController?, title: String?) -> (key: UUID, value: Registration)? {
+    if let item, let direct = values.first(where: { $0.value.item === item }) {
+      return direct
+    }
+    if let item, let nested = values.first(where: { entry in
+      guard let reg = entry.value.item else { return false }
+      return reg.parent === item || item.parent === reg
+    }) {
+      return nested
+    }
+    if let title, !title.isEmpty, let byTitle = values.first(where: { $0.value.tab.title == title }) {
+      return byTitle
+    }
+    return nil
+  }
+  private func enqueue(_ item: UIViewController?, title: String?, in controller: UITabBarController) {
+    guard let entry = matchEntry(item: item, title: title),
       pending.insert(entry.value.tab).inserted else { return }
     let token = entry.key, tab = entry.value.tab
-    // UIKit may send the modern UITab and legacy controller callbacks for the same tap.
-    DispatchQueue.main.async { [weak self, weak controller, weak item] in
+    // UIKit may send shouldSelectTab and didSelectTab for the same tap; coalesce to one action.
+    DispatchQueue.main.async { [weak self, weak controller] in
       guard let self, self.pending.remove(tab) != nil else { return }
-      guard let controller, let item, controller.selectedViewController === item,
-        let current = self.values[token], current.item === item else { return }
+      guard controller != nil, let current = self.values[token] else { return }
       current.action(tab)
     }
   }
