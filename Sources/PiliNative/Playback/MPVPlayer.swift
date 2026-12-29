@@ -30,6 +30,10 @@ import UIKit
   private var notifications: [NSObjectProtocol] = []
   private var picture: MPVPiPSession?
   private var preferredHardware = "videotoolbox"
+  private var activeHardware = "videotoolbox"
+  private var renderRecoveryStep = 0
+  private var lastRenderRecoveryHost = -Double.infinity
+  private var clearedShadersForRecovery = false
   private var backgrounded = false
   private var usedSoftwarePiPInBackground = false
   private var disabledVideoInBackground = false
@@ -90,6 +94,9 @@ import UIKit
     super.init()
     backgrounded = inBackground
     client.observe { [weak self] value in self?.receive(value) }
+    client.observeRenderRecovery { [weak self] gen, recovery in
+      self?.recoverRender(generation: gen, recovery: recovery)
+    }
     renderer.onFirstFrameRendered = { [weak self] gen in
       guard let self, self.currentItem?.generation == gen, !self.hasRenderedVideoFrame else { return }
       self.hasRenderedVideoFrame = true
@@ -159,7 +166,7 @@ import UIKit
       let host = ProcessInfo.processInfo.systemUptime
       let rate = timeControlStatus == .playing ? Double(self.rate) : 0
       core.rebindVideo(
-        hardware: preferredHardware == "no" ? "no" : "videotoolbox-copy",
+        hardware: activeHardware == "no" ? "no" : "videotoolbox-copy",
         enabled: true,
         position: position, rate: rate, host: host, after: done)
       refreshBackgroundPolicy()
@@ -186,7 +193,7 @@ import UIKit
     let rate = timeControlStatus == .playing ? Double(self.rate) : 0
     let done = renderer.setSuspended(true, softwarePiP: true, wait: false)
     core.rebindVideo(
-      hardware: preferredHardware == "no" ? "no" : "videotoolbox-copy",
+      hardware: activeHardware == "no" ? "no" : "videotoolbox-copy",
       enabled: true,
       position: position, rate: rate, host: host, after: done)
   }
@@ -207,7 +214,7 @@ import UIKit
       let host = ProcessInfo.processInfo.systemUptime
       let rate = timeControlStatus == .playing ? Double(self.rate) : 0
       core.rebindVideo(
-        hardware: preferredHardware, enabled: !audioOnly,
+        hardware: activeHardware, enabled: !audioOnly,
         position: position, rate: rate, host: host, after: ready)
     } else if hadDisabledVideo && !audioOnly {
       // Returning from background audio: GL context and shaders stayed warm, and mpv 0.41's
@@ -246,6 +253,45 @@ import UIKit
     if next.ended && !ended { ended = true; onEnd?() }
     if !next.ended { ended = false }
   }
+  private func recoverRender(generation: UUID, recovery: MPVCore.RenderRecovery) {
+    guard let item = currentItem, item.generation == generation, !audioOnly else { return }
+    guard !backgrounded || usedSoftwarePiPInBackground else { return }
+    let now = ProcessInfo.processInfo.systemUptime
+    guard now - lastRenderRecoveryHost >= 1.0 else { return }
+    let position = currentTime().seconds
+    let currentRate: Double = timeControlStatus == .playing ? Double(self.rate) : 0
+    let targetHardware: String
+    let extraOptions: [String: String]
+    if recovery == .shader && !clearedShadersForRecovery {
+      clearedShadersForRecovery = true
+      targetHardware = backgrounded && usedSoftwarePiPInBackground && activeHardware != "no"
+        ? "videotoolbox-copy" : activeHardware
+      extraOptions = ["glsl-shaders": ""]
+    } else if activeHardware == "videotoolbox", renderRecoveryStep < 1 {
+      renderRecoveryStep = 1
+      activeHardware = "videotoolbox-copy"
+      targetHardware = activeHardware
+      extraOptions = [:]
+    } else if activeHardware != "no", renderRecoveryStep < 2 {
+      renderRecoveryStep = 2
+      activeHardware = "no"
+      targetHardware = "no"
+      extraOptions = [:]
+    } else if renderRecoveryStep < 3 {
+      renderRecoveryStep = 3
+      activeHardware = "no"
+      targetHardware = "no"
+      extraOptions = ["vf": "format=nv12", "glsl-shaders": ""]
+    } else {
+      return
+    }
+    lastRenderRecoveryHost = now
+    let ready = renderer.resetContext()
+    core.rebindVideo(
+      hardware: targetHardware, enabled: true,
+      position: position, rate: currentRate, host: now,
+      extraOptions: extraOptions, after: ready)
+  }
   func load(video: String, audio: String?, reference: URL, start: Double, autoplay: Bool,
             volume: AudioMeasurements? = nil) {
     renderer.setPageReleased(false)
@@ -260,6 +306,9 @@ import UIKit
     hasRenderedVideoFrame = false
     firstFrameSubject.send(false)
     disabledVideoInBackground = false
+    renderRecoveryStep = 0
+    lastRenderRecoveryHost = -Double.infinity
+    clearedShadersForRecovery = false
     items.send(item)
     let defaults = UserDefaults.standard
     let hardware = defaults.object(forKey: DecoderPreference.enabledKey) as? Bool ?? true
@@ -267,6 +316,7 @@ import UIKit
     let copy = choices.first.map { $0.contains("copy") } ?? false
     let soft = choices.first == "no"
     preferredHardware = !hardware || soft ? "no" : copy ? "videotoolbox-copy" : "videotoolbox"
+    activeHardware = preferredHardware
     let buffer = MediaBufferPolicy.current(live: false)
     let stored = defaults.object(forKey: VideoTransport.bufferKey) as? Double ?? 20
     // Keep cache-secs generous and hysteresis short so 1080P60/4K streams stay continuously
@@ -275,8 +325,8 @@ import UIKit
     let hysteresis = min(4.0, seconds / 4.0)
     let sync = PresentationMode.current
     let filters = AudioFilterChoice.current(volume)
-    let hwdec: String = backgrounded && usedSoftwarePiPInBackground && preferredHardware != "no"
-      ? "videotoolbox-copy" : preferredHardware
+    let hwdec: String = backgrounded && usedSoftwarePiPInBackground && activeHardware != "no"
+      ? "videotoolbox-copy" : activeHardware
     let maxBytes = max(4 * 1024 * 1024, buffer)
     let backBytes = max(4 * 1024 * 1024, min(buffer, 16 * 1024 * 1024))
     // Default "system" sync uses audio clock so un-paced GL draws never trigger audio-resample
@@ -286,6 +336,7 @@ import UIKit
     let af: String = filters.isEmpty ? "" : "lavfi=[\(filters)]"
     let options: [String: String] = [
       "hwdec": hwdec,
+      "vf": "",
       "sws-fast": "yes",
       "sws-scaler": "bilinear",
       "cache": "yes",
@@ -364,6 +415,9 @@ import UIKit
     hasRenderedVideoFrame = false
     firstFrameSubject.send(false)
     disabledVideoInBackground = false
+    renderRecoveryStep = 0
+    lastRenderRecoveryHost = -Double.infinity
+    clearedShadersForRecovery = false
     picture?.stopPlayback()
     items.send(nil)
     changes.send()

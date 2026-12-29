@@ -21,6 +21,10 @@ struct MPVSnapshot {
 /// All client commands and event reads run here. Rendering has its own GL queue.
 /// The mailbox holds one snapshot, so a busy main thread never accumulates progress callbacks.
 final class MPVCore: @unchecked Sendable {
+  enum RenderRecovery: Sendable {
+    case hardwareDecode
+    case shader
+  }
   private var handle: OpaquePointer?
   private let handleLock = NSLock()
   private var liveHandle: OpaquePointer?
@@ -32,6 +36,7 @@ final class MPVCore: @unchecked Sendable {
   private var mailbox: MPVSnapshot?
   private var deliveryQueued = false
   private var receiver: ((MPVSnapshot) -> Void)?
+  private var renderRecoveryReceiver: ((UUID, RenderRecovery) -> Void)?
   private var snapshot = MPVSnapshot()
   private var stopped = false
   private var active = false
@@ -119,6 +124,7 @@ final class MPVCore: @unchecked Sendable {
       mpv_observe_property(created, 0, property, MPV_FORMAT_FLAG)
     }
     mpv_observe_property(created, 0, "video-out-params", MPV_FORMAT_NODE)
+    mpv_request_log_messages(created, "error")
     mpv_set_wakeup_callback(created, { raw in
       guard let raw else { return }
       Unmanaged<MPVCore>.fromOpaque(raw).takeUnretainedValue().wakeupSource?.add(data: 1)
@@ -128,6 +134,11 @@ final class MPVCore: @unchecked Sendable {
   func observe(_ receiver: @escaping (MPVSnapshot) -> Void) {
     mailboxLock.lock()
     self.receiver = receiver
+    mailboxLock.unlock()
+  }
+  func observeRenderRecovery(_ receiver: @escaping (UUID, RenderRecovery) -> Void) {
+    mailboxLock.lock()
+    self.renderRecoveryReceiver = receiver
     mailboxLock.unlock()
   }
   func set(_ name: String, _ value: String) {
@@ -145,11 +156,13 @@ final class MPVCore: @unchecked Sendable {
   }
   func rebindVideo(
     hardware: String, enabled: Bool, position: Double, rate: Double, host: Double,
+    extraOptions: [String: String] = [:],
     after ready: DispatchGroup? = nil
   ) {
     queue.async { [weak self] in
       ready?.wait()
       guard let self, !self.stopped, self.active, let handle = self.handle else { return }
+      for (key, value) in extraOptions { mpv_set_property_string(handle, key, value) }
       // Freeing an active render context clears the selected track but leaves the
       // vid option at auto. Writing auto again alone is a no-op in mpv 0.41.
       let target = position + max(0, ProcessInfo.processInfo.systemUptime - host) * rate
@@ -415,6 +428,12 @@ final class MPVCore: @unchecked Sendable {
           syncRenderableGeneration()
           urgent = true
         }
+      case MPV_EVENT_LOG_MESSAGE:
+        guard let rawData = event.data else { continue }
+        let msg = rawData.assumingMemoryBound(to: mpv_event_log_message.self).pointee
+        let prefix = msg.prefix.map { String(cString: $0) } ?? ""
+        let text = msg.text.map { String(cString: $0) } ?? ""
+        handleLogMessage(prefix: prefix, text: text)
       default: break
       }
     }
@@ -425,6 +444,44 @@ final class MPVCore: @unchecked Sendable {
     }
     if drained >= 256 {
       wakeupSource?.add(data: 1)
+    }
+  }
+  private func handleLogMessage(prefix: String, text: String) {
+    let lowerPrefix = prefix.lowercased()
+    let lowerText = text.lowercased()
+    let isRenderPrefix = lowerPrefix.contains("libmpv")
+      || lowerPrefix.contains("vo/gpu")
+      || lowerPrefix.contains("opengl")
+      || lowerPrefix.contains("hwdec")
+    let recovery: RenderRecovery?
+    if lowerText.contains("error compiling shader")
+      || lowerText.contains("error linking shader")
+      || lowerText.contains("shader compilation failed")
+      || lowerText.contains("shader linking failed")
+      || lowerText.contains("failed compiling")
+    {
+      recovery = .shader
+    } else if lowerText.contains("cvopenglestexturecache")
+      || lowerText.contains("error creating iosurface texture")
+      || lowerText.contains("unsupported cvpixelbuffer")
+      || lowerText.contains("error mapping frame")
+      || lowerText.contains("failed to map frame")
+      || lowerText.contains("no suitable hwdec")
+      || (isRenderPrefix && (lowerText.contains("unsupported format")
+        || lowerText.contains("unsupported pixel format")))
+    {
+      recovery = .hardwareDecode
+    } else {
+      recovery = nil
+    }
+    guard let recovery else { return }
+    let generation = snapshot.generation
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.mailboxLock.lock()
+      let callback = self.renderRecoveryReceiver
+      self.mailboxLock.unlock()
+      callback?(generation, recovery)
     }
   }
   private func publish() {

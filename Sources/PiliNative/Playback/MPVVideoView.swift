@@ -12,7 +12,6 @@ final class MPVRenderer: @unchecked Sendable {
   private let core: MPVCore
   private let queue = DispatchQueue(label: "pili.mpv.render", qos: .userInteractive)
   private var gl: EAGLContext?
-  private var glCurrent = false
   private var context: OpaquePointer?
   private var updates: DispatchSourceUserDataAdd?
   private var surfaces: [UUID: Surface] = [:]
@@ -45,15 +44,6 @@ final class MPVRenderer: @unchecked Sendable {
     updates = source
     source.resume()
   }
-  private func bindGLIfNeeded() {
-    guard !suspended, let gl, !glCurrent else { return }
-    if EAGLContext.setCurrent(gl) { glCurrent = true }
-  }
-  private func unbindGLIfNeeded() {
-    guard glCurrent else { return }
-    EAGLContext.setCurrent(nil)
-    glCurrent = false
-  }
   private func initialize() -> Bool {
     if context != nil { return true }
     guard let handle = core.renderHandle() else { return false }
@@ -62,10 +52,15 @@ final class MPVRenderer: @unchecked Sendable {
       result = pili_mpv_create_software_renderer(handle, &context)
     } else {
       guard let gl = EAGLContext(api: .openGLES3) ?? EAGLContext(api: .openGLES2) else { return false }
+      guard EAGLContext.setCurrent(gl) else { return false }
+      defer { EAGLContext.setCurrent(nil) }
       self.gl = gl
-      glCurrent = EAGLContext.setCurrent(gl)
       result = pili_mpv_create_renderer(handle, &context)
-      CVOpenGLESTextureCacheCreate(kCFAllocatorDefault, nil, gl, nil, &textureCache)
+      if result >= 0, context != nil {
+        CVOpenGLESTextureCacheCreate(kCFAllocatorDefault, nil, gl, nil, &textureCache)
+      } else {
+        self.gl = nil
+      }
     }
     guard result >= 0, let context else { core.renderFailed(result); return false }
     mpv_render_context_set_update_callback(context, { raw in
@@ -118,8 +113,8 @@ final class MPVRenderer: @unchecked Sendable {
       suspendLock.lock()
       let blocked = glBlocked
       suspendLock.unlock()
-      if !suspended && !blocked, gl != nil {
-        bindGLIfNeeded()
+      if !suspended && !blocked, let gl, EAGLContext.setCurrent(gl) {
+        defer { EAGLContext.setCurrent(nil) }
         destroy(surface)
       }
     }
@@ -156,11 +151,10 @@ final class MPVRenderer: @unchecked Sendable {
     if !suspended && blocked { return }
     guard !closed, !pageReleased, context != nil || !surfaces.isEmpty || frames?.active == true,
       initialize(), let context else { return }
-    bindGLIfNeeded()
-    let flags = mpv_render_context_update(context)
-    let hasNewFrame = (flags & UInt64(MPV_RENDER_UPDATE_FRAME.rawValue)) != 0
-    guard force || hasNewFrame else { return }
     if suspended {
+      let flags = mpv_render_context_update(context)
+      let hasNewFrame = (flags & UInt64(MPV_RENDER_UPDATE_FRAME.rawValue)) != 0
+      guard force || hasNewFrame else { return }
       // Never submit GL work while backgrounded. VideoToolbox-copy still decodes
       // in hardware; libmpv's SW renderer scales/converts directly into our small PiP lease.
       if let frames, let buffer = frames.next(force: force) {
@@ -173,36 +167,49 @@ final class MPVRenderer: @unchecked Sendable {
       mpv_render_context_report_swap(context)
       return
     }
-    guard let gl else { return }
+    guard let gl, EAGLContext.setCurrent(gl) else { return }
+    defer { EAGLContext.setCurrent(nil) }
+    let flags = mpv_render_context_update(context)
+    let hasNewFrame = (flags & UInt64(MPV_RENDER_UPDATE_FRAME.rawValue)) != 0
+    guard force || hasNewFrame else { return }
     // Render frontmost (most recently attached, e.g. fullscreen) surface first; reuse via ES3 blit
-    // for any coexisting transition surface instead of running mpv/Anime4K shaders twice per frame.
+    // for coexisting transition surfaces and PiP before presentRenderbuffer discards the backing.
     let ordered = surfaceOrder.reversed().compactMap { surfaces[$0] }
-    var primaryRendered: Surface?
+    var readySurfaces: [Surface] = []
+    readySurfaces.reserveCapacity(ordered.count)
+    for surface in ordered {
+      if prepareSurface(surface, with: gl) { readySurfaces.append(surface) }
+    }
     var presentedAny = false
     var fed = false
-    for surface in ordered {
-      guard prepareSurface(surface, with: gl) else { continue }
-      if let primary = primaryRendered, gl.api == .openGLES3 {
-        glDisable(GLenum(GL_SCISSOR_TEST))
-        glBindFramebuffer(GLenum(GL_READ_FRAMEBUFFER), primary.fbo)
-        glReadBuffer(GLenum(GL_COLOR_ATTACHMENT0))
-        glBindFramebuffer(GLenum(GL_DRAW_FRAMEBUFFER), surface.fbo)
-        glBlitFramebuffer(
-          0, 0, primary.width, primary.height,
-          0, 0, surface.width, surface.height,
-          GLbitfield(GL_COLOR_BUFFER_BIT), GLenum(GL_LINEAR))
-      } else {
-        glBindFramebuffer(GLenum(GL_FRAMEBUFFER), surface.fbo)
-        pili_mpv_render(context, Int32(surface.fbo), surface.width, surface.height)
-        if primaryRendered == nil { primaryRendered = surface }
+    if let primary = readySurfaces.first {
+      glBindFramebuffer(GLenum(GL_FRAMEBUFFER), primary.fbo)
+      pili_mpv_render(context, Int32(primary.fbo), primary.width, primary.height)
+      for surface in readySurfaces.dropFirst() {
+        if gl.api == .openGLES3 {
+          glDisable(GLenum(GL_SCISSOR_TEST))
+          glBindFramebuffer(GLenum(GL_READ_FRAMEBUFFER), primary.fbo)
+          glReadBuffer(GLenum(GL_COLOR_ATTACHMENT0))
+          glBindFramebuffer(GLenum(GL_DRAW_FRAMEBUFFER), surface.fbo)
+          glBlitFramebuffer(
+            0, 0, primary.width, primary.height,
+            0, 0, surface.width, surface.height,
+            GLbitfield(GL_COLOR_BUFFER_BIT), GLenum(GL_LINEAR))
+        } else {
+          glBindFramebuffer(GLenum(GL_FRAMEBUFFER), surface.fbo)
+          pili_mpv_render(context, Int32(surface.fbo), surface.width, surface.height)
+        }
       }
-      if !fed { feed(surface, force: force); fed = true }
-      glBindRenderbuffer(GLenum(GL_RENDERBUFFER), surface.color)
-      if gl.presentRenderbuffer(Int(GL_RENDERBUFFER)) {
-        presentedAny = true
-      } else {
-        surface.dirty = true
-        surface.complete = false
+      feed(primary, force: force)
+      fed = true
+      for surface in readySurfaces {
+        glBindRenderbuffer(GLenum(GL_RENDERBUFFER), surface.color)
+        if gl.presentRenderbuffer(Int(GL_RENDERBUFFER)) {
+          presentedAny = true
+        } else {
+          surface.dirty = true
+          surface.complete = false
+        }
       }
     }
     if !fed {
@@ -210,7 +217,7 @@ final class MPVRenderer: @unchecked Sendable {
       else { pili_mpv_skip_render(context) }
     }
     mpv_render_context_report_swap(context)
-    if presentedAny && hasNewFrame, let activeGen = core.activeRenderableGeneration(),
+    if presentedAny && (hasNewFrame || force), let activeGen = core.activeRenderableGeneration(),
        reportedFrameGeneration != activeGen {
       reportedFrameGeneration = activeGen
       let callback = onFirstFrameRendered
@@ -309,10 +316,9 @@ final class MPVRenderer: @unchecked Sendable {
       if blocked && !targetSW {
         // Non-PiP background: drain pending GPU commands via glFinish and stop submitting GL,
         // while keeping EAGLContext, mpv_render_context, shaders, and FBOs warm for instant return.
-        if !suspended, let gl {
-          if !glCurrent { glCurrent = EAGLContext.setCurrent(gl) }
+        if !suspended, let gl, EAGLContext.setCurrent(gl) {
+          defer { EAGLContext.setCurrent(nil) }
           glFinish()
-          unbindGLIfNeeded()
         }
         return
       }
@@ -321,9 +327,6 @@ final class MPVRenderer: @unchecked Sendable {
         suspended = targetSW
         guard !pageReleased else { return }
         _ = initialize()
-        if !targetSW {
-          unbindGLIfNeeded()
-        }
       } else if !blocked && !suspended {
         // Returning to foreground from non-PiP background: GL context & FBOs are already warm.
         // Do not force-draw yet; mpv will push the next synced frame naturally.
@@ -338,6 +341,24 @@ final class MPVRenderer: @unchecked Sendable {
       _ = done.wait(timeout: .now() + .milliseconds(300))
     }
     return done
+  }
+  /// Drops and recreates the render context on the GL queue so a latched shader or
+  /// hardware-interop error state in libmpv can recover without recreating the player.
+  func resetContext() -> DispatchGroup {
+    let ready = DispatchGroup()
+    ready.enter()
+    queue.async { [self] in
+      defer { ready.leave() }
+      guard !closed, !pageReleased else { return }
+      suspendLock.lock()
+      let blocked = glBlocked
+      suspendLock.unlock()
+      if !suspended && blocked { return }
+      reportedFrameGeneration = nil
+      releaseContext(finish: false)
+      _ = initialize()
+    }
+    return ready
   }
   func close(_ completion: @escaping () -> Void) {
     queue.async { [self] in
@@ -354,15 +375,16 @@ final class MPVRenderer: @unchecked Sendable {
     }
   }
   private func releaseContext(finish: Bool = false) {
-    if let gl {
-      if !glCurrent { glCurrent = EAGLContext.setCurrent(gl) }
+    let activeGL: EAGLContext? = gl.flatMap { EAGLContext.setCurrent($0) ? $0 : nil }
+    defer {
+      if activeGL != nil { EAGLContext.setCurrent(nil) }
     }
     if let context {
       mpv_render_context_set_update_callback(context, nil, nil)
       mpv_render_context_free(context)
     }
     context = nil
-    if gl != nil {
+    if activeGL != nil {
       if pipFBO != 0 {
         glDeleteFramebuffers(1, &pipFBO)
         pipFBO = 0
@@ -370,7 +392,15 @@ final class MPVRenderer: @unchecked Sendable {
       surfaces.values.forEach(destroy)
       textureCache = nil
       if finish { glFinish() } else { glFlush() }
-      unbindGLIfNeeded()
+    } else {
+      pipFBO = 0
+      textureCache = nil
+      for surface in surfaces.values {
+        surface.fbo = 0
+        surface.color = 0
+        surface.dirty = true
+        surface.complete = false
+      }
     }
     gl = nil
   }
