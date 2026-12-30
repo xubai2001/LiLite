@@ -573,7 +573,8 @@ final class PlayerModel: ObservableObject {
       }
     }
     Self.audioSessionQueue.async {
-      try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+      try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [])
+      try? AVAudioSession.sharedInstance().setActive(true)
     }
   }
   private func open(

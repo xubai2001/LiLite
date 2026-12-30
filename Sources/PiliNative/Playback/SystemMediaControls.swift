@@ -22,11 +22,13 @@ struct SystemMediaTitle {
     temporaryEnabled ?? (UserDefaults.standard.object(forKey: Self.key) as? Bool ?? true)
   }
   private weak var player: (any PlaybackEngine)?
+  private var isVideo = true
   private var title = SystemMediaTitle(title: "")
   private var play: (() -> Void)?, pause: (() -> Void)?, seek: ((Double) -> Void)?
   private var next: (() -> Void)?, previous: (() -> Void)?
   private var rateObservation: AnyCancellable?
   private var defaultsObservation: NSObjectProtocol?
+  private var lifecycleObservations: [NSObjectProtocol] = []
   private var timer: Any?, targets: [(MPRemoteCommand, Any)] = []
   private var coverTask: Task<Void, Never>?, artwork: MPMediaItemArtwork?
   private var stamp = UUID(), commands = UUID(), enabled = true
@@ -49,6 +51,7 @@ struct SystemMediaTitle {
     let held = ownsSession && self.player === player
     close(reselect: !held)
     self.player = player
+    self.isVideo = video
     if video { VideoInterruptionRecovery.shared.register(player) }
     self.title = title
     self.play = play ?? { [weak player] in player?.play() }
@@ -82,6 +85,19 @@ struct SystemMediaTitle {
         self.updateOwnership()
       }
     }
+    let lifecycleNames: [Notification.Name] = [
+      UIApplication.willResignActiveNotification,
+      UIApplication.didEnterBackgroundNotification,
+      UIApplication.didBecomeActiveNotification,
+    ]
+    lifecycleObservations = lifecycleNames.map { name in
+      NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+        Task { @MainActor in
+          guard let self, self.stamp == token else { return }
+          self.syncForLifecycle()
+        }
+      }
+    }
     timer = player.addPeriodicTimeObserver(
       forInterval: CMTime(seconds: 2, preferredTimescale: 1), queue: .main
     ) { [weak self] _ in
@@ -90,6 +106,29 @@ struct SystemMediaTitle {
         self.publish()
       }
     }
+    // If the engine is already playing when bound (e.g. autoplay started), adopt immediately.
+    updateOwnership()
+  }
+  private func syncForLifecycle() {
+    guard enabled, let player else { return }
+    if !ownsSession && player.rate > 0 {
+      adopt()
+      return
+    }
+    guard ownsSession else { return }
+    if player.rate > 0 {
+      ensureAudioSessionActive()
+    }
+    if artwork == nil && coverTask == nil && title.cover != nil {
+      refreshCover()
+    }
+    publish()
+  }
+  private func ensureAudioSessionActive() {
+    let mode: AVAudioSession.Mode = isVideo ? .moviePlayback : .default
+    let session = AVAudioSession.sharedInstance()
+    try? session.setCategory(.playback, mode: mode, options: [])
+    try? session.setActive(true)
   }
   private func updateOwnership() {
     guard let player, enabled else {
@@ -106,8 +145,10 @@ struct SystemMediaTitle {
     enabled = policyEnabled
     Self.history.removeAll { $0.owner == nil || $0.owner === self }
     Self.history.append(Previous(self))
-    Self.current?.resign()
+    Self.current?.resign(forHandoff: true)
     Self.current = self
+    if (player?.rate ?? 0) > 0 { ensureAudioSessionActive() }
+    UIApplication.shared.beginReceivingRemoteControlEvents()
     install()
     refreshCover()
     publish()
@@ -130,17 +171,22 @@ struct SystemMediaTitle {
   private func refreshCover() {
     coverTask?.cancel(); coverTask = nil; artwork = nil
     if let url = title.cover {
-        let token = stamp
-        coverTask = Task { [weak self] in
-          guard
-            let pic = try? await ArtworkStore.shared.image(
-              url, pixels: 480, maximum: 3 * 1024 * 1024),
-            !Task.isCancelled, let self, self.stamp == token, self.title.cover == url, self.ownsSession
-          else { return }
-          self.artwork = MPMediaItemArtwork(boundsSize: pic.size) { _ in pic }
-          self.publish()
-        }
+      // Seed synchronously from the in-memory artwork cache when available so Lock Screen &
+      // Dynamic Island get cover art on frame 0 without waiting for an async fetch.
+      if let cached = ArtworkStore.bestCachedImage(url, pixels: 480)?.image {
+        artwork = MPMediaItemArtwork(boundsSize: cached.size) { _ in cached }
       }
+      let token = stamp
+      coverTask = Task { [weak self] in
+        guard
+          let pic = try? await ArtworkStore.shared.image(
+            url, pixels: 480, maximum: 3 * 1024 * 1024),
+          !Task.isCancelled, let self, self.stamp == token, self.title.cover == url, self.ownsSession
+        else { return }
+        self.artwork = MPMediaItemArtwork(boundsSize: pic.size) { _ in pic }
+        self.publish()
+      }
+    }
   }
   private func install() {
     commands = UUID()
@@ -203,23 +249,30 @@ struct SystemMediaTitle {
   }
   func publish() {
     guard ownsSession, enabled, let player else { return }
+    let rate = player.rate
+    let mediaType: MPNowPlayingInfoMediaType = isVideo ? .video : .audio
     var info: [String: Any] = [
       MPMediaItemPropertyTitle: title.title,
+      MPNowPlayingInfoPropertyMediaType: mediaType.rawValue,
       MPNowPlayingInfoPropertyIsLiveStream: title.live,
-      MPNowPlayingInfoPropertyPlaybackRate: player.rate,
+      MPNowPlayingInfoPropertyPlaybackRate: rate,
       MPNowPlayingInfoPropertyDefaultPlaybackRate: player.defaultRate,
     ]
-    info[MPMediaItemPropertyArtist] = title.artist
-    info[MPMediaItemPropertyArtwork] = artwork
+    if let artist = title.artist { info[MPMediaItemPropertyArtist] = artist }
+    if let artwork { info[MPMediaItemPropertyArtwork] = artwork }
     if !title.live {
-      let d = Optional(player.playbackDuration)
+      let d = player.playbackDuration
       let t = player.currentTime().seconds
-      if let d, d.isFinite && d > 0 { info[MPMediaItemPropertyPlaybackDuration] = d }
+      if d.isFinite && d > 0 { info[MPMediaItemPropertyPlaybackDuration] = d }
       if t.isFinite { info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = max(0, t) }
     }
-    MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    let center = MPNowPlayingInfoCenter.default()
+    center.nowPlayingInfo = info
+    // Explicitly reporting playbackState is required on iOS 16–26 for non-AVPlayer engines (mpv)
+    // to surface in the Dynamic Island and Lock Screen Now Playing widget.
+    center.playbackState = rate > 0 ? .playing : .paused
   }
-  private func resign() {
+  private func resign(forHandoff: Bool = false) {
     guard ownsSession else { return }
     Self.current = nil
     commands = UUID()
@@ -228,7 +281,12 @@ struct SystemMediaTitle {
     artwork = nil
     for (command, key) in targets { command.removeTarget(key) }
     targets.removeAll()
-    MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    if !forHandoff {
+      let center = MPNowPlayingInfoCenter.default()
+      center.nowPlayingInfo = nil
+      center.playbackState = .stopped
+      UIApplication.shared.endReceivingRemoteControlEvents()
+    }
   }
   static func clearForExit() {
     let owners = history.compactMap(\.owner)
@@ -237,13 +295,15 @@ struct SystemMediaTitle {
   func close() { close(reselect: true) }
   private func close(reselect: Bool) {
     let wasCurrent = ownsSession
-    resign()
+    resign(forHandoff: false)
     Self.history.removeAll { $0.owner == nil || $0.owner === self }
     stamp = UUID()
     rateObservation?.cancel()
     rateObservation = nil
     if let defaultsObservation { NotificationCenter.default.removeObserver(defaultsObservation) }
     defaultsObservation = nil
+    for obs in lifecycleObservations { NotificationCenter.default.removeObserver(obs) }
+    lifecycleObservations.removeAll()
     if let timer { player?.removeTimeObserver(timer) }
     timer = nil
     player = nil

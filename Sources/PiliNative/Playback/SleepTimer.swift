@@ -79,6 +79,21 @@ import SwiftUI
     state = .scheduled(Date().addingTimeInterval(Double(minutes) * 60), afterItem: afterItem)
     armWake()
   }
+  /// Updates the active timer's finish action and wait-for-video flag without resetting the deadline.
+  func updateOptions(afterItem: Bool, action: FinishAction) {
+    guard !preparingExit, state != .off else { return }
+    if self.action != action {
+      if self.action == .quit, let token = exitToken {
+        SleepExitFence.shared.cancel(token)
+        exitToken = nil
+      }
+      self.action = action
+      if action == .quit { exitToken = SleepExitFence.shared.arm() }
+    }
+    if case .scheduled(let deadline, _) = state {
+      state = .scheduled(deadline, afterItem: afterItem)
+    }
+  }
   private func armWake() {
     wake?.cancel()
     guard case .scheduled(let deadline, _) = state else { return }
@@ -202,9 +217,10 @@ struct SleepTimerButton: View {
     }
   }
 }
-/// The original's 定时关闭 panel: 禁用 / 15 / 30 / 45 / 60 (and the last custom length) with a
-/// check on the running one — a tap starts it and closes — then 自定义 (hour/minute wheels),
-/// 额外等待视频播放完毕, and the action chips; the countdown sits at the title's right.
+/// Card-based 定时关闭 panel matching iOS 26 sheet design:
+/// - "时长" card: 3×2 tile grid (15/30/45/60/90 分钟 + 自定义)
+/// - "时间到后" card: 3 action tiles (暂停播放 / 返回首页 / 退出应用)
+/// - "播完这个视频再停" toggle card (non-live)
 struct SleepTimerForm: View {
   let live: Bool
   var embedded = false
@@ -217,93 +233,336 @@ struct SleepTimerForm: View {
   @State private var minute = 30
   @Environment(\.dismiss) private var systemDismiss
   @Environment(\.roomPanelClose) private var panelClose
+
+  private static let presets = [15, 30, 45, 60, 90]
+
   /// In the live room's panel, closing closes the panel (dismiss would leave the room).
   private func dismiss() { if let panelClose { panelClose(()) } else { systemDismiss() } }
   private var action: PlaybackSleepTimer.FinishAction {
     PlaybackSleepTimer.FinishAction(rawValue: actionRaw) ?? .pause
   }
   private var running: Bool { timer.state != .off }
-  private static func label(_ m: Int) -> String {
-    if m == 0 { return "禁用" }
-    if m == 60 { return "60分钟" }
-    let h = m / 60, r = m % 60
-    return h > 0 && r > 0 ? "\(h)小时\(r)分钟" : h > 0 ? "\(h)小时" : "\(r)分钟"
+  private var isCustomRunning: Bool {
+    running && chosen > 0 && !Self.presets.contains(chosen)
   }
+
+  private static func shortLabel(_ m: Int) -> String {
+    let h = m / 60, r = m % 60
+    if h > 0 && r > 0 { return "\(h)时\(r)分" }
+    if h > 0 { return "\(h) 小时" }
+    return "\(r) 分钟"
+  }
+
+  private static func actionSymbol(_ a: PlaybackSleepTimer.FinishAction) -> String {
+    switch a {
+    case .pause: return "pause.circle"
+    case .home: return "house"
+    case .quit: return "power"
+    }
+  }
+
   var body: some View {
-    List {
-      Section {
-        ForEach(Array(Set([0, 15, 30, 45, 60, chosen])).sorted(), id: \.self) { m in
-          Button { start(m) } label: {
-            HStack {
-              Text(Self.label(m)).foregroundStyle(.primary)
-              Spacer()
-              if (running ? chosen : 0) == m {
-                Image(systemName: "checkmark").font(.body.weight(.semibold)).foregroundStyle(.tint)
-              }
-            }.contentShape(Rectangle())
-          }
+    ScrollView {
+      VStack(alignment: .leading, spacing: 20) {
+        if running {
+          activeBanner
         }
-        Button {
-          hour = (chosen > 0 ? chosen : 30) / 60; minute = (chosen > 0 ? chosen : 30) % 60
-          custom = true
-        } label: {
-          HStack { Text("自定义").foregroundStyle(.primary); Spacer() }.contentShape(Rectangle())
+        durationSection
+        afterTimeSection
+        if !live {
+          waitItemCard
         }
-        if !live { Toggle("额外等待视频播放完毕", isOn: $wait) }
       }
-      Section {
-        HStack(spacing: 10) {
-          Text("倒计时结束:")
-          ForEach(PlaybackSleepTimer.FinishAction.allCases, id: \.self) { a in
-            Button {
-              guard a != action else { return }
-              TouchFeedback.light()
-              actionRaw = a.rawValue
-            } label: {
-              Text(a.rawValue).font(.footnote.weight(a == action ? .semibold : .regular))
-                .foregroundStyle(a == action ? Color.accentColor : Color.secondary)
-                .padding(.horizontal, 10).padding(.vertical, 5)
-                .background(a == action ? Color.accentColor.opacity(0.14) : Color(uiColor: .tertiarySystemFill),
-                  in: Capsule())
-            }.buttonStyle(.plain)
+      .padding(.horizontal, 16)
+      .padding(.top, embedded ? 10 : 12)
+      .padding(.bottom, 28)
+    }
+    .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+    .navigationTitle("定时关闭")
+    .navigationBarTitleDisplayMode(.inline)
+    .toolbar {
+      if !embedded {
+        ToolbarItem(placement: .topBarTrailing) {
+          Button {
+            dismiss()
+          } label: {
+            Image(systemName: "xmark")
+              .font(.system(size: 14, weight: .semibold))
           }
+          .accessibilityLabel("关闭")
         }
       }
     }
-    .navigationTitle("定时关闭").navigationBarTitleDisplayMode(.inline)
-    .toolbar {
-      ToolbarItem(placement: .topBarTrailing) { countdown }
-      if panelClose == nil && !embedded { ToolbarItem(placement: .topBarLeading) { Button("关闭") { dismiss() } } }
+    .onChange(of: wait) { _, newValue in
+      if running {
+        timer.updateOptions(afterItem: !live && newValue, action: action)
+      }
     }
     .sheet(isPresented: $custom) {
       NavigationStack {
         HStack(spacing: 0) {
-          Picker("时", selection: $hour) { ForEach(0..<25, id: \.self) { Text(String(format: "%02d", $0)).tag($0) } }
-            .pickerStyle(.wheel)
+          Picker("时", selection: $hour) {
+            ForEach(0..<25, id: \.self) { Text(String(format: "%02d", $0)).tag($0) }
+          }
+          .pickerStyle(.wheel)
           Text("时")
-          Picker("分", selection: $minute) { ForEach(0..<60, id: \.self) { Text(String(format: "%02d", $0)).tag($0) } }
-            .pickerStyle(.wheel)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+          Picker("分", selection: $minute) {
+            ForEach(0..<60, id: \.self) { Text(String(format: "%02d", $0)).tag($0) }
+          }
+          .pickerStyle(.wheel)
           Text("分")
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 20)
-        .navigationTitle("自定义").navigationBarTitleDisplayMode(.inline)
+        .navigationTitle("自定义时长")
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
           ToolbarItem(placement: .cancellationAction) { Button("取消") { custom = false } }
           ToolbarItem(placement: .confirmationAction) {
-            Button("确认") { custom = false; start(hour * 60 + minute) }
+            Button("确认") {
+              let total = hour * 60 + minute
+              custom = false
+              if total > 0 { start(total) }
+            }
+            .disabled(hour == 0 && minute == 0)
           }
         }
       }
       .presentationDetents([.height(300)])
     }
   }
-  @ViewBuilder private var countdown: some View {
-    switch timer.state {
-    case .off: EmptyView()
-    case .scheduled(let end, _): Text(end, style: .timer).monospacedDigit().font(.subheadline).foregroundStyle(.secondary)
-    case .finishingItem: Text("本集结束").font(.subheadline).foregroundStyle(.secondary)
+
+  // MARK: - Active Countdown Banner
+
+  private var activeBanner: some View {
+    HStack(spacing: 12) {
+      Image(systemName: "hourglass")
+        .font(.system(size: 16, weight: .semibold))
+        .foregroundStyle(Color.accentColor)
+      VStack(alignment: .leading, spacing: 2) {
+        switch timer.state {
+        case .scheduled(let end, _):
+          HStack(spacing: 4) {
+            Text("剩余")
+              .font(.subheadline.weight(.medium))
+            Text(end, style: .timer)
+              .font(.subheadline.weight(.semibold).monospacedDigit())
+              .foregroundStyle(Color.accentColor)
+          }
+        case .finishingItem:
+          Text("等待当前视频播完后执行")
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(Color.accentColor)
+        case .off:
+          EmptyView()
+        }
+        Text("到期后：\(action.rawValue)")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
+      Spacer(minLength: 8)
+      Button {
+        TouchFeedback.light()
+        timer.cancel()
+        AppToast.show("已取消定时关闭")
+      } label: {
+        Text("取消定时")
+          .font(.footnote.weight(.semibold))
+          .foregroundStyle(.red)
+          .padding(.horizontal, 12)
+          .padding(.vertical, 6)
+          .background(Color.red.opacity(0.12), in: Capsule())
+      }
+      .buttonStyle(.plain)
+    }
+    .padding(.horizontal, 16)
+    .padding(.vertical, 12)
+    .background(
+      Color(uiColor: .secondarySystemGroupedBackground),
+      in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+    )
+  }
+
+  // MARK: - Duration Card
+
+  private var durationSection: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Text("时长")
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+        .padding(.leading, 6)
+
+      LazyVGrid(
+        columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3),
+        spacing: 10
+      ) {
+        ForEach(Self.presets, id: \.self) { m in
+          let selected = running && chosen == m
+          Button {
+            if selected {
+              TouchFeedback.light()
+              timer.cancel()
+              AppToast.show("已取消定时关闭")
+            } else {
+              start(m)
+            }
+          } label: {
+            VStack(spacing: 3) {
+              Text("\(m)")
+                .font(.system(size: 21, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(selected ? Color.accentColor : Color.primary)
+              Text("分钟")
+                .font(.caption)
+                .foregroundStyle(selected ? Color.accentColor.opacity(0.85) : Color.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 68)
+            .background(
+              selected ? Color.accentColor.opacity(0.13) : Color(uiColor: .tertiarySystemFill),
+              in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .overlay {
+              if selected {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                  .stroke(Color.accentColor.opacity(0.65), lineWidth: 1.5)
+              }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("\(m) 分钟")
+          .accessibilityAddTraits(selected ? .isSelected : [])
+        }
+
+        // 6th tile: 自定义
+        Button {
+          TouchFeedback.light()
+          let seed = chosen > 0 ? chosen : 30
+          hour = seed / 60
+          minute = seed % 60
+          custom = true
+        } label: {
+          VStack(spacing: 5) {
+            Image(systemName: "slider.horizontal.3")
+              .font(.system(size: 19, weight: .medium))
+              .foregroundStyle(isCustomRunning ? Color.accentColor : Color.primary)
+            Text(isCustomRunning ? Self.shortLabel(chosen) : "自定义")
+              .font(.caption.weight(isCustomRunning ? .semibold : .regular))
+              .foregroundStyle(isCustomRunning ? Color.accentColor : Color.primary)
+              .lineLimit(1)
+              .minimumScaleFactor(0.85)
+          }
+          .frame(maxWidth: .infinity)
+          .frame(height: 68)
+          .background(
+            isCustomRunning ? Color.accentColor.opacity(0.13) : Color(uiColor: .tertiarySystemFill),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+          )
+          .overlay {
+            if isCustomRunning {
+              RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.accentColor.opacity(0.65), lineWidth: 1.5)
+            }
+          }
+          .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("自定义时长")
+        .accessibilityAddTraits(isCustomRunning ? .isSelected : [])
+      }
+      .padding(14)
+      .background(
+        Color(uiColor: .secondarySystemGroupedBackground),
+        in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+      )
     }
   }
+
+  // MARK: - Action After Timer Card
+
+  private var afterTimeSection: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Text("时间到后")
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+        .padding(.leading, 6)
+
+      HStack(spacing: 10) {
+        ForEach(PlaybackSleepTimer.FinishAction.allCases, id: \.self) { item in
+          let selected = item == action
+          Button {
+            guard !selected else { return }
+            TouchFeedback.light()
+            actionRaw = item.rawValue
+            if running {
+              timer.updateOptions(afterItem: !live && wait, action: item)
+            }
+          } label: {
+            VStack(spacing: 8) {
+              Image(systemName: Self.actionSymbol(item))
+                .font(.system(size: 21, weight: .medium))
+                .foregroundStyle(selected ? Color.accentColor : Color.primary)
+              Text(item.rawValue)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(Color.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 74)
+            .background(
+              selected ? Color.accentColor.opacity(0.13) : Color(uiColor: .tertiarySystemFill),
+              in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .overlay {
+              if selected {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                  .stroke(Color.accentColor.opacity(0.65), lineWidth: 1.5)
+              }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel(item.rawValue)
+          .accessibilityAddTraits(selected ? .isSelected : [])
+        }
+      }
+      .padding(14)
+      .background(
+        Color(uiColor: .secondarySystemGroupedBackground),
+        in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+      )
+    }
+  }
+
+  // MARK: - Wait For Current Video Card
+
+  private var waitItemCard: some View {
+    HStack(spacing: 12) {
+      VStack(alignment: .leading, spacing: 3) {
+        Text("播完这个视频再停")
+          .font(.body.weight(.medium))
+          .foregroundStyle(.primary)
+        Text("时间到了还没放完，就等它放完")
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+      }
+      Spacer(minLength: 8)
+      Toggle("播完这个视频再停", isOn: $wait.withTouchFeedback)
+        .labelsHidden()
+    }
+    .padding(.horizontal, 16)
+    .padding(.vertical, 14)
+    .background(
+      Color(uiColor: .secondarySystemGroupedBackground),
+      in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+    )
+  }
+
   private func start(_ m: Int) {
     TouchFeedback.light()
     if m <= 0 {
@@ -311,8 +570,8 @@ struct SleepTimerForm: View {
     } else {
       chosen = m
       timer.schedule(minutes: m, afterItem: !live && wait, action: action)
+      AppToast.show("已设定时：\(Self.shortLabel(m))后\(action.rawValue)")
     }
-    dismiss()
   }
 }
 

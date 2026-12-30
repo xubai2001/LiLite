@@ -24,8 +24,9 @@ struct ArchiveMoreActions {
 }
 
 /// Non-fullscreen video "更多" sheet: speed pill grid card, 4-column circular "工具" grid, and
-/// grouped "播放" settings list. All secondary screens push cleanly on a dedicated `NavigationStack`
-/// path so every item responds reliably without sheet-on-sheet conflicts.
+/// grouped "播放" settings list. Uses a pure state-driven page router so every secondary screen
+/// opens reliably on iOS 26 without outer `NavigationStack` sheet conflicts, with a Liquid Glass
+/// header bar (`<` / title / `×`) matching the system sheet chrome.
 struct ArchivePlaybackOptions: View {
   private enum MoreRoute: Hashable {
     case cast
@@ -42,6 +43,36 @@ struct ArchivePlaybackOptions: View {
     case chapters
     case summary
     case sponsor
+
+    var title: String {
+      switch self {
+      case .cast: return "投屏"
+      case .capture: return "截图"
+      case .cache: return "离线缓存"
+      case .notes: return "视频笔记"
+      case .danmakuList: return "弹幕列表"
+      case .danmakuSettings: return "弹幕设置"
+      case .sleepTimer: return "定时关闭"
+      case .subtitles: return "字幕"
+      case .vodLine: return "视频线路"
+      case .volume: return "播放器音量"
+      case .engine: return "播放器内核"
+      case .chapters: return "分段"
+      case .summary: return "视频总结"
+      case .sponsor: return "空降标记"
+      }
+    }
+
+    /// Subpages that expose their own toolbar buttons (保存 / 记笔记 / 刷新 / 投屏菜单),
+    /// `.searchable`, or 3rd-level `NavigationLink`s use an isolated inner `NavigationStack`.
+    var usesNativeNavChrome: Bool {
+      switch self {
+      case .cast, .danmakuList, .danmakuSettings, .notes, .cache, .volume:
+        return true
+      case .capture, .sleepTimer, .subtitles, .vodLine, .engine, .chapters, .summary, .sponsor:
+        return false
+      }
+    }
   }
 
   @ObservedObject var model: PlayerModel
@@ -54,7 +85,7 @@ struct ArchivePlaybackOptions: View {
   @AppStorage(SpeedPresets.key) private var speedData = Data()
   @AppStorage("audio.gainPercent") private var gainPercent = 100.0
   @AppStorage(PlaybackEngineKind.key) private var engineRaw = PlaybackEngineKind.mpv.rawValue
-  @State private var path: [MoreRoute] = []
+  @State private var activeRoute: MoreRoute?
   @State private var speed = 1.0
   @State private var addedWatchLater = false
   @State private var savingCover = false
@@ -64,7 +95,9 @@ struct ArchivePlaybackOptions: View {
   private var effectiveAID: Int64? {
     actions.video?.aid ?? actions.video.flatMap { ArchiveNumber.av($0.bvid) }
   }
-  private var effectiveCID: Int64? { actions.cid ?? model.timeline.source?.cid }
+  private var effectiveCID: Int64? {
+    actions.cid ?? model.timeline.source?.cid ?? actions.video?.cid ?? actions.video?.pages?.first?.cid
+  }
   private var effectiveCastSubject: CastSubject? {
     if let subject = actions.castSubject { return subject }
     guard let video = actions.video else { return nil }
@@ -78,7 +111,41 @@ struct ArchivePlaybackOptions: View {
   }
 
   var body: some View {
-    NavigationStack(path: $path) {
+    ZStack {
+      Color(uiColor: .systemGroupedBackground)
+        .ignoresSafeArea()
+
+      rootPage
+        .opacity(activeRoute == nil ? 1 : 0)
+        .allowsHitTesting(activeRoute == nil)
+        .accessibilityHidden(activeRoute != nil)
+
+      if let route = activeRoute {
+        subpageContainer(for: route)
+          .id(route)
+          .transition(.asymmetric(
+            insertion: .move(edge: .trailing),
+            removal: .move(edge: .trailing)
+          ))
+          .zIndex(1)
+      }
+    }
+    .onAppear { speed = Double(model.rate) }
+    .onReceive(model.engine.statePublisher) { _ in
+      let current = Double(model.rate)
+      if current > 0, abs(speed - current) > 0.001 { speed = current }
+    }
+    .onDisappear {
+      flushVodLineReloadIfNeeded()
+    }
+    .presentationBackground(Color(uiColor: .systemGroupedBackground))
+    .presentationDetents([.fraction(0.68), .large])
+    .presentationDragIndicator(.visible)
+  }
+
+  private var rootPage: some View {
+    VStack(spacing: 0) {
+      sheetHeader(title: "更多", showBack: false)
       ScrollView {
         VStack(alignment: .leading, spacing: 18) {
           speedCard
@@ -90,41 +157,76 @@ struct ArchivePlaybackOptions: View {
         .padding(.top, 8)
         .padding(.bottom, 28)
       }
-      .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
-      .navigationTitle("更多")
-      .navigationBarTitleDisplayMode(.inline)
-      .toolbar {
-        ToolbarItem(placement: .topBarTrailing) {
-          Button {
-            dismiss()
-          } label: {
-            Image(systemName: "xmark")
-              .font(.system(size: 14, weight: .semibold))
-          }
-          .accessibilityLabel("关闭")
-        }
-      }
-      .navigationDestination(for: MoreRoute.self) { route in
+    }
+  }
+
+  @ViewBuilder private func subpageContainer(for route: MoreRoute) -> some View {
+    if route.usesNativeNavChrome {
+      NavigationStack {
         destination(for: route)
+          .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+              Button {
+                popRoute()
+              } label: {
+                Image(systemName: "chevron.left")
+                  .font(.system(size: 16, weight: .semibold))
+              }
+              .accessibilityLabel("返回")
+            }
+          }
       }
+      .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+    } else {
+      VStack(spacing: 0) {
+        sheetHeader(title: route.title, showBack: true)
+        destination(for: route)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+      }
+      .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
     }
-    .onAppear { speed = Double(model.rate) }
-    .onReceive(model.engine.statePublisher) { _ in
-      let current = Double(model.rate)
-      if current > 0, abs(speed - current) > 0.001 { speed = current }
-    }
-    .onChange(of: path) { old, new in
-      if old.contains(.vodLine), !new.contains(.vodLine),
-         let before = linePrefsBeforePush
-      {
-        linePrefsBeforePush = nil
-        if before != linePreferencesSnapshot {
-          Task { await model.reloadLine() }
+  }
+
+  private func sheetHeader(title: String, showBack: Bool) -> some View {
+    ZStack {
+      Text(title)
+        .font(.headline.weight(.semibold))
+        .foregroundStyle(.primary)
+        .lineLimit(1)
+        .padding(.horizontal, 68)
+
+      HStack {
+        if showBack {
+          Button {
+            popRoute()
+          } label: {
+            Image(systemName: "chevron.left")
+              .font(.system(size: 17, weight: .semibold))
+              .foregroundStyle(.primary)
+              .frame(width: 40, height: 40)
+              .piliGlass(in: Circle(), interactive: true)
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("返回")
         }
+        Spacer(minLength: 0)
+        Button {
+          TouchFeedback.light()
+          dismiss()
+        } label: {
+          Image(systemName: "xmark")
+            .font(.system(size: 16, weight: .medium))
+            .foregroundStyle(.primary)
+            .frame(width: 40, height: 40)
+            .piliGlass(in: Circle(), interactive: true)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("关闭")
       }
     }
-    .presentationDetents([.fraction(0.68), .large])
-    .presentationDragIndicator(.visible)
+    .padding(.horizontal, 16)
+    .padding(.top, 18)
+    .padding(.bottom, 8)
   }
 
   // MARK: - Speed Card
@@ -820,7 +922,28 @@ struct ArchivePlaybackOptions: View {
   // MARK: - Actions
 
   private func push(_ route: MoreRoute) {
-    path.append(route)
+    withAnimation(.snappy(duration: 0.28, extraBounce: 0)) {
+      activeRoute = route
+    }
+  }
+
+  private func popRoute() {
+    TouchFeedback.light()
+    let leaving = activeRoute
+    withAnimation(.snappy(duration: 0.26, extraBounce: 0)) {
+      activeRoute = nil
+    }
+    if leaving == .vodLine {
+      flushVodLineReloadIfNeeded()
+    }
+  }
+
+  private func flushVodLineReloadIfNeeded() {
+    guard let before = linePrefsBeforePush else { return }
+    linePrefsBeforePush = nil
+    if before != linePreferencesSnapshot {
+      Task { await model.reloadLine() }
+    }
   }
 
   private func dismissThen(_ action: @escaping @MainActor () -> Void) {
