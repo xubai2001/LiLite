@@ -250,14 +250,14 @@ import SwiftUI
             }
 
             let now = ProcessInfo.processInfo.systemUptime
-            if now - acc.lastFlush >= 0.04 {
+            if now - acc.lastFlush >= 0.075 {
               acc.lastFlush = now
               acc.cancelPending()
               self.streamBuffer.text = acc.text
               self.streamBuffer.reasoning = acc.reasoning
             } else if acc.pendingFlush == nil {
               acc.pendingFlush = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(40))
+                try? await Task.sleep(for: .milliseconds(75))
                 guard !Task.isCancelled, let self else { return }
                 acc.pendingFlush = nil
                 acc.lastFlush = ProcessInfo.processInfo.systemUptime
@@ -542,6 +542,9 @@ import SwiftUI
       4. 【查证事实】凡涉及视频内容、字幕、评论、弹幕、搜索、动态、直播、关注/粉丝、历史或收藏夹，优先调用对应工具查证，不要凭空编造。
       5. 【时间戳与视频引用】引用视频时刻统一用 [MM:SS] 或 [H:MM:SS] 格式（如 [03:25]）；引用视频附上准确 BV 号。找广告/恰饭时先看字幕，再调用 mark_skip_segments 写入进度条。
       6. 【B 站账号写操作】点赞、投币、一键三连、收藏、新建收藏夹、稍后再看、关注/取关/拉黑、发评论、发弹幕、暂停/删除观看历史时，直接调用相应工具；客户端会自动按用户权限模式处理预览确认和撤销。
+      7. 【轻哩软件知识库与防幻觉】当用户询问轻哩自身功能、“某某设置在哪里改”、哪些设置只能手动修改、播放器/系统限制、故障排查或 Agent 自身能力时，先调用 `search_app_knowledge` 按主题和关键词检索对应章节再作答（回答“在哪里设置”优先给「设置 › 一级 › 二级」路径；实际帮用户改设置仍以 `list_app_settings` 为准）。知识库和实时工具均未提及的功能或入口，直接说明“不确定/当前版本未包含”，禁止编造菜单路径或虚构功能。
+
+      \(AgentKnowledgeBase.compactPromptIndex)
       """
     ]
     if let ctx = effectiveVideoContext {

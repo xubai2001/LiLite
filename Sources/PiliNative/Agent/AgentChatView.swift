@@ -263,9 +263,13 @@ struct AgentChatView: View {
       .onReceive(runner.streamBuffer.$text) { text in
         guard runner.isRunning, !userScrolledAway, !text.isEmpty else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastAutoScroll >= 0.12 else { return }
+        guard now - lastAutoScroll >= 0.16 else { return }
         lastAutoScroll = now
-        proxy.scrollTo("agent.bottom", anchor: .bottom)
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+          proxy.scrollTo("agent.bottom", anchor: .bottom)
+        }
       }
     }
   }
@@ -602,9 +606,7 @@ private struct AgentMessageBubble: View {
         }
         if !message.text.isEmpty {
           VStack(alignment: .leading, spacing: 8) {
-            markdownText(id: message.id, raw: message.text)
-              .font(.subheadline)
-              .foregroundStyle(.primary)
+            AgentMarkdownView(text: message.text, cacheKey: message.id.uuidString, streaming: false)
               .textSelection(.enabled)
               .environment(\.openURL, OpenURLAction { url in
                 if let parsed = SharedLink.parse(url.absoluteString) {
@@ -1029,31 +1031,6 @@ private struct AgentMessageBubble: View {
       Text("失败").font(.caption2.weight(.semibold)).foregroundStyle(.red)
     }
   }
-
-  private final class MarkdownBox: NSObject {
-    let value: AttributedString
-    init(_ value: AttributedString) { self.value = value }
-  }
-  private static let markdownCache: NSCache<NSString, MarkdownBox> = {
-    let c = NSCache<NSString, MarkdownBox>()
-    c.countLimit = 128
-    return c
-  }()
-
-  private func markdownText(id: UUID, raw: String) -> Text {
-    let key = "\(id.uuidString)|\(raw.count)" as NSString
-    if let hit = Self.markdownCache.object(forKey: key) {
-      return Text(hit.value)
-    }
-    if let attributed = try? AttributedString(
-      markdown: raw,
-      options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace))
-    {
-      Self.markdownCache.setObject(MarkdownBox(attributed), forKey: key)
-      return Text(attributed)
-    }
-    return Text(raw)
-  }
 }
 
 /// Isolated leaf observer for the single active streaming assistant bubble so earlier messages
@@ -1101,12 +1078,11 @@ private struct AgentStreamingAssistantContent: View {
       }
     }
     if !liveText.isEmpty {
-      Text(verbatim: liveText)
-        .font(.subheadline)
-        .foregroundStyle(.primary)
+      AgentMarkdownView(text: liveText, cacheKey: messageID.uuidString, streaming: true)
         .padding(.horizontal, 13).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .transaction { $0.animation = nil }
     }
   }
 }

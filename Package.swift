@@ -46,7 +46,7 @@ let package = Package(
         .product(name: "CLiveRemux", package: "MediaKit"),
         .product(name: "CMPV", package: "MediaKit"),
       ],
-      resources: [.copy("Notices"), .copy("UpscaleAssets")],
+      resources: [.copy("Notices"), .copy("UpscaleAssets"), .copy("AgentKnowledge")],
       swiftSettings: developmentFlags)
   ]
 )

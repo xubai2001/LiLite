@@ -9,6 +9,7 @@ extension AgentTools {
 
   static func appDisplayName(for toolName: String) -> String? {
     switch toolName {
+    case "search_app_knowledge": return "检索轻哩知识库"
     case "list_app_settings": return "查看应用设置"
     case "update_app_settings": return "修改应用设置"
     case "reset_app_settings": return "恢复默认设置"
@@ -73,6 +74,14 @@ extension AgentTools {
     ])
 
     var list: [AgentToolSchema] = []
+    list.append(schema(
+      name: "search_app_knowledge",
+      description: "按需检索内置的轻哩 LiLite 软件知识库（仅返回最相关的 1–3 个章节以节省 token）。回答任何关于轻哩功能、设置页面路径（「设置 › 一级 › 二级」）、哪些设置只能手动改、双内核差异、已知限制或常见问答前，优先调用此工具核实事实，防止幻觉。不传 query 时可查看指定主题的章节目录。",
+      properties: [
+        "query": prop("string", "检索关键词或短语（如「画中画」「定时关闭」「手动设置」「mpv AVPlayer」「弹幕屏蔽」「空降助手」「离线缓存」「备份」）；留空则返回章节目录"),
+        "topic": prop("string", "可选主题过滤：overview(软件概览)、settings-map(设置路径地图)、settings-keys(AI可调key表)、browsing(首页/搜索/番剧/直播)、playback(播放器/画质/字幕/弹幕/手势/定时/听视频/投屏)、interaction(互动/评论/动态/私信)、library-account(历史/收藏/离线/账号/备份)、agent(Agent能力与权限)、faq-limits(只能手动改的设置/已知限制/FAQ)"),
+        "max_sections": prop("integer", "可选最多返回章节数，范围 1–5，默认 3"),
+      ], required: []))
     list.append(schema(
       name: "list_app_settings",
       description: "查询轻哩 App 所有可配置设置项的精确 key、当前值与允许值（覆盖外观主题、导航动效、120Hz、播放画质倍速、详情手势、空降助手、弹幕样式过滤、推荐/评论/动态过滤、搜索提醒、网络系统共 105+ 项）。修改任何设置前可先用此工具查清 key。",
@@ -242,6 +251,20 @@ extension AgentTools {
   ) async throws -> AgentToolExecutionResult? {
     let ctx = videoContext ?? AgentAppBridge.shared.activeVideoContext
     switch call.name {
+    case "search_app_knowledge":
+      let query = args["query"]?.stringValue
+      let topic = args["topic"]?.stringValue
+      let maxSections = args["max_sections"]?.intValue ?? 3
+      let result = AgentKnowledgeBase.shared.search(
+        query: query,
+        topic: topic,
+        maxSections: maxSections
+      )
+      let preview = result.matchCount > 0
+        ? "已检索知识库（命中 \(result.matchCount) 节）"
+        : "知识库未命中直接章节"
+      return AgentToolExecutionResult(output: result.text, preview: preview)
+
     case "list_app_settings":
       let category = args["category"]?.stringValue
       let query = args["query"]?.stringValue
