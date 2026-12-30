@@ -102,6 +102,11 @@ final class MPVRenderer: @unchecked Sendable {
       let blocked = glBlocked
       suspendLock.unlock()
       if !suspended && blocked { return }
+      reportedFrameGeneration = nil
+      for surface in surfaces.values {
+        surface.dirty = true
+        surface.complete = false
+      }
       _ = initialize()
     }
     return ready
@@ -137,6 +142,9 @@ final class MPVRenderer: @unchecked Sendable {
   private func prepareSurface(_ surface: Surface, with gl: EAGLContext) -> Bool {
     if surface.dirty {
       destroy(surface)
+      guard surface.layer.bounds.width > 0, surface.layer.bounds.height > 0, !surface.layer.isHidden else {
+        return false
+      }
       glGenFramebuffers(1, &surface.fbo)
       glGenRenderbuffers(1, &surface.color)
       glBindRenderbuffer(GLenum(GL_RENDERBUFFER), surface.color)
@@ -222,6 +230,14 @@ final class MPVRenderer: @unchecked Sendable {
     if !fed {
       if frames?.active == true { feed(nil, force: force) }
       else { pili_mpv_skip_render(context) }
+      // If a drawable is attached but temporarily unready (e.g. mid-push/pop zoom transition),
+      // poke the render loop shortly after so the picture appears as soon as CoreAnimation settles.
+      if !surfaces.isEmpty, core.activeRenderableGeneration() != nil {
+        queue.asyncAfter(deadline: .now() + .milliseconds(45)) { [weak self] in
+          guard let self, !self.closed, !self.pageReleased, !self.surfaces.isEmpty else { return }
+          self.draw(force: true)
+        }
+      }
     }
     mpv_render_context_report_swap(context)
     if presentedAny && (hasNewFrame || force) {
@@ -398,6 +414,7 @@ final class MPVRenderer: @unchecked Sendable {
     }
   }
   private func releaseContext(finish: Bool = false) {
+    reportedFrameGeneration = nil
     let activeGL: EAGLContext? = gl.flatMap { EAGLContext.setCurrent($0) ? $0 : nil }
     defer {
       if activeGL != nil { EAGLContext.setCurrent(nil) }
@@ -564,6 +581,7 @@ struct MPVVideoView: UIViewRepresentable {
     private let drawable = CAEAGLLayer()
     private let id = UUID()
     private var attached = false
+    private var disconnectTicket: UInt64 = 0
     private var sizeWatch: AnyCancellable?
     private var lastSize = CGSize.zero
     private var sourceSize = CGSize.zero
@@ -594,6 +612,8 @@ struct MPVVideoView: UIViewRepresentable {
     required init?(coder: NSCoder) { nil }
     override func didMoveToWindow() {
       super.didMoveToWindow()
+      disconnectTicket &+= 1
+      let ticket = disconnectTicket
       // The screen this window is on, not UIScreen.main (iPhone Duo inner/outer, external display).
       if let scale = window?.screen.scale, scale > 0, drawable.contentsScale != scale {
         contentScaleFactor = scale
@@ -608,22 +628,34 @@ struct MPVVideoView: UIViewRepresentable {
         drawable.isHidden = false
         CATransaction.commit()
         player?.preparePiP(in: window)
+        lastSize = .zero
         renderer.attach(id, layer: drawable)
+        setNeedsLayout()
+        DispatchQueue.main.async { [weak self] in
+          guard let self, self.window != nil else { return }
+          self.lastSize = .zero
+          self.setNeedsLayout()
+        }
       } else if window != nil {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         drawable.isHidden = false
         CATransaction.commit()
-        // Back in a window while still attached (handed between views): its storage is taken
-        // again from the layer at its next layout rather than trusted.
+        // Back in a window while still attached (handed between views or zoom transition reparent):
+        // its storage is taken again from the layer at its next layout rather than trusted.
         lastSize = .zero
         setNeedsLayout()
+        DispatchQueue.main.async { [weak self] in
+          guard let self, self.window != nil else { return }
+          self.lastSize = .zero
+          self.setNeedsLayout()
+        }
       } else if window == nil {
         // Handed between views, the drawable is out of any window for a moment (the old view
         // leaves before the new one arrives): it stays attached, still showing its picture,
         // unless it stays out.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-          guard let self, self.window == nil else { return }
+          guard let self, self.disconnectTicket == ticket, self.window == nil else { return }
           self.disconnect()
         }
       }

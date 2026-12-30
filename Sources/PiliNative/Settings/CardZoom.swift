@@ -252,13 +252,27 @@ private final class TouchWatch: UIGestureRecognizer {
       if let host = page.viewIfLoaded, touched?.isDescendant(of: host) == true { return true }
       presented = page.presentedViewController
     }
+    // Also walk the touched view's responder chain: on iOS 26 a sheet presented by a child tab
+    // or navigation controller may not sit directly on `window.rootViewController.presentedViewController`.
+    var responder: UIResponder? = touched
+    while let node = responder {
+      if let vc = node as? UIViewController, vc.presentingViewController != nil { return true }
+      responder = node.next
+    }
     var view = touched
     while let current = view {
       // Use NSStringFromClass instead of String(describing: type(of:)) to avoid multi-KB Swift
       // generic demangling on every touch down across the entire app.
+      // Skip Swift-mangled hosting views (`_Tt...`): their generic type arguments include
+      // `.sheet`/`.alert`/`.contextMenu` modifiers on the root hierarchy and would falsely match
+      // every tap in the app, disabling CardZoom.
       let raw = NSStringFromClass(type(of: current))
-      let name = raw.prefix { $0 != "<" }
-      if name.contains("Menu") || name.contains("Alert") { return true }
+      if !raw.hasPrefix("_Tt") {
+        let name = raw.prefix { $0 != "<" }
+        if name.contains("Menu") || name.contains("Alert") {
+          return true
+        }
+      }
       view = current.superview
     }
     return false

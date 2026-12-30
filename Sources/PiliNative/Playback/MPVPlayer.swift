@@ -37,6 +37,7 @@ import UIKit
   private var backgrounded = false
   private var usedSoftwarePiPInBackground = false
   private var disabledVideoInBackground = false
+  private static weak var activeForegroundPlayer: MPVPlayer?
   private var frameWatchdogTask: Task<Void, Never>?
   private var frameStallRecoveryStage = 0
   private var lastStallReloadHost = -Double.infinity
@@ -257,13 +258,27 @@ import UIKit
     client.stop()
     renderer.close { client.shutdown() }
   }
+  private func claimForegroundPlayback() {
+    if let previous = Self.activeForegroundPlayer, previous !== self, !InAppMiniPlayer.shared.owns(previous) {
+      if previous.timeControlStatus != .paused {
+        previous.pause()
+      }
+    }
+    Self.activeForegroundPlayer = self
+  }
   private func receive(_ next: MPVSnapshot) {
     guard let item = currentItem, next.generation == item.generation else { return }
     let priorFailure = state.failure
+    let becameReadyPlaying = (!state.loaded || state.paused || state.buffering)
+      && next.loaded && !next.paused && !next.buffering && !next.ended
     let changed = state.paused != next.paused || state.speed != next.speed
       || state.buffering != next.buffering || state.loaded != next.loaded || state.ended != next.ended
       || state.width != next.width || state.height != next.height || priorFailure != next.failure
+      || abs(state.duration - next.duration) > 0.5
     state = next
+    if becameReadyPlaying && !backgrounded && !audioOnly && frameWatchdogTask == nil {
+      armFrameWatchdog()
+    }
     if changed { changes.send() }
     onUpdate?()
     if let failure = next.failure, priorFailure != failure { onFailure?(failure) }
@@ -328,7 +343,7 @@ import UIKit
       try? await Task.sleep(for: .milliseconds(900))
       guard !Task.isCancelled, self.currentItem?.generation == generation,
         !self.audioOnly, !self.backgrounded, self.timeControlStatus == .playing,
-        self.playbackReady, self.state.width > 0, !self.state.buffering
+        self.playbackReady, !self.state.buffering
       else { return }
       let nowPos = self.currentTime().seconds
       let nowFrames = self.renderer.presentedFrameCount
@@ -336,8 +351,8 @@ import UIKit
         self.frameStallRecoveryStage = 0
         return
       }
-      // Audio & danmaku clock advanced while zero new video frames presented -> frozen video.
-      guard nowPos - anchorPos >= 0.45 else { return }
+      // Audio & danmaku clock advanced while zero new video frames presented -> frozen or black video.
+      guard nowPos - anchorPos >= 0.55 else { return }
       self.recoverFrozenVideoFrames(generation: generation)
     }
   }
@@ -412,6 +427,7 @@ import UIKit
     let screenHz = Int(max(60, (UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.screen.maximumFramesPerSecond) ?? 60))
     let af: String = filters.isEmpty ? "" : "lavfi=[\(filters)]"
     let options: [String: String] = [
+      "vid": audioOnly ? "no" : "auto",
       "hwdec": hwdec,
       "vf": "",
       "sws-fast": "yes",
@@ -427,12 +443,17 @@ import UIKit
       "autosync": String(PresentationMode.smoothing),
       "af": af,
     ]
+    if autoplay { claimForegroundPlayback() }
     activateAudio()
     let ready = renderer.prepareForLoad()
     core.load(video, audio: audio, reference: reference.absoluteString, start: start,
       paused: !autoplay, generation: item.generation, options: options, after: ready)
     updateVideoTrack()
-    if autoplay { didPlay() }
+    if autoplay {
+      didPlay()
+      armFrameWatchdog()
+    }
+    changes.send()
   }
   func refreshSound(_ volume: AudioMeasurements?) {
     let filters = AudioFilterChoice.current(volume)
@@ -469,6 +490,7 @@ import UIKit
   func play() {
     guard currentItem != nil else { return }
     cancelInterruption()
+    claimForegroundPlayback()
     activateAudio()
     if state.ended { seek(to: .zero) }
     state.paused = false

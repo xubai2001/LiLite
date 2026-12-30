@@ -49,14 +49,6 @@ struct NavigationTabBarProbe: UIViewControllerRepresentable {
       for sub in view.subviews { resetBarTransforms(sub) }
     }
 
-    private static func stripBarAnimations(_ view: UIView) {
-      view.layer.removeAllAnimations()
-      if let sublayers = view.layer.sublayers {
-        for layer in sublayers { layer.removeAllAnimations() }
-      }
-      for sub in view.subviews { stripBarAnimations(sub) }
-    }
-
     private func revealTabBarCleanly(
       tabs: UITabBarController, nav: UINavigationController, root: UIViewController,
       ticket: Int, animateFade: Bool
@@ -75,28 +67,27 @@ struct NavigationTabBarProbe: UIViewControllerRepresentable {
       }
       isRevealing = true
       // Step 1: Unhide UIKit's tab bar and synchronize SwiftUI's toolbar visibility while
-      // `bar.alpha == 0`. Keeping `tabBarMinimizeBehavior = .never` on arrival prevents iOS 26
-      // from laying out a minimized left-edge orb over a scrolled-down ProfileView ("我的").
+      // `bar.alpha == 0`. Never strip CoreAnimation keys from `UITabBar` subviews/sublayers —
+      // iOS 26's Liquid Glass platter relies on internal animations to reveal tab items, and
+      // calling `removeAllAnimations()` on its sublayers can leave a tab icon blank.
       UIView.performWithoutAnimation {
         bar.alpha = 0
         Self.resetBarTransforms(bar)
-        if tabs.tabBarMinimizeBehavior != .never {
-          tabs.tabBarMinimizeBehavior = .never
-        }
         if #available(iOS 18, *), tabs.isTabBarHidden {
           tabs.setTabBarHidden(false, animated: false)
         }
-        tabs.view.setNeedsLayout()
-        tabs.view.layoutIfNeeded()
+        if tabs.tabBarMinimizeBehavior != .never {
+          tabs.tabBarMinimizeBehavior = .never
+          tabs.updatePropertiesIfNeeded()
+        }
         bar.setNeedsLayout()
         bar.layoutIfNeeded()
-        Self.stripBarAnimations(bar)
       }
       changed(false)
 
       // Step 2: Wait one RunLoop turn so SwiftUI's `.toolbar(.visible, for: .tabBar)` pass and
-      // iOS 26's Liquid Glass selection lens settle onto the active tab while `bar.alpha == 0`,
-      // then strip any implicit selection-orb jump and fade the settled Dock cleanly into view.
+      // iOS 26's Liquid Glass selection lens & tab buttons finish laying out while `bar.alpha == 0`,
+      // then smoothly fade the settled Dock into view without touching internal sublayer animations.
       DispatchQueue.main.async { [weak self, weak tabs, weak nav, weak root] in
         guard let self else { return }
         guard let tabs, let nav, let root, self.generation == ticket,
@@ -106,12 +97,7 @@ struct NavigationTabBarProbe: UIViewControllerRepresentable {
           return
         }
         let bar = tabs.tabBar
-        UIView.performWithoutAnimation {
-          Self.resetBarTransforms(bar)
-          bar.setNeedsLayout()
-          bar.layoutIfNeeded()
-          Self.stripBarAnimations(bar)
-        }
+        Self.resetBarTransforms(bar)
         if animateFade && !UIAccessibility.isReduceMotionEnabled {
           UIView.animate(
             withDuration: 0.18,

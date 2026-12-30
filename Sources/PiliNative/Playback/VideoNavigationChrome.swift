@@ -9,6 +9,8 @@ import UIKit
   private weak var engine: (any PlaybackEngine)?
   private var baseVolume: Float = 1
   private var wasMuted = false
+  private var wasPlaying = false
+  private var didPauseEngine = false
   private var captured = false
   private var fadingOut = false
   private var displayLink: CADisplayLink?
@@ -20,7 +22,8 @@ import UIKit
 
   func begin(engine: (any PlaybackEngine)?) {
     guard let engine else { return }
-    guard engine.timeControlStatus != .paused, !engine.isMuted, engine.presentationVolume > 0.001 else {
+    let playing = engine.timeControlStatus != .paused && engine.rate > 0
+    guard playing, !engine.isMuted, engine.presentationVolume > 0.001 else {
       return
     }
     if !captured || self.engine !== engine {
@@ -28,38 +31,47 @@ import UIKit
       self.engine = engine
       baseVolume = engine.presentationVolume
       wasMuted = engine.isMuted
+      wasPlaying = true
+      didPauseEngine = false
       captured = true
       fadingOut = false
     }
   }
 
   /// Tracks finger progress (0...1) during an interactive card-zoom swipe back.
+  /// Never pauses or mutes while the user is still holding/deciding, so abandoning the swipe
+  /// keeps playback 100% continuous with zero freeze.
   func setInteractiveProgress(_ progress: CGFloat) {
     guard captured, !fadingOut, let engine else { return }
     let clamped = max(0, min(1, Double(progress)))
-    // Gentle perceptual ducking under the finger; drops smoothly as the card pulls away.
-    let factor = Float(pow(max(0, 1 - clamped * 1.85), 1.6))
+    let factor = Float(max(0.45, 1.0 - clamped * 0.55))
     engine.presentationVolume = baseVolume * factor
   }
 
-  /// Commits a smooth perceptual fade-out to silence + pause over `duration` seconds
-  /// (~0.14–0.16s, completing at the midpoint of the ~0.31–0.37s card shrink animation).
-  func fadeOutAndPause(duration: TimeInterval) {
+  /// Commits a smooth perceptual fade-out to silence once exit is confirmed (reaching silence
+  /// halfway through the exit card shrink animation). Leaves `engine.pause()` to final teardown
+  /// so a late-cancelled transition can never get stuck paused.
+  func fadeOutAndPause(duration: TimeInterval, pauseAtEnd: Bool = false) {
     guard captured, !fadingOut, let engine else { return }
     fadingOut = true
     let current = engine.presentationVolume
     if current <= 0.002 || duration <= 0.01 {
-      finishSilence(on: engine)
+      finishSilence(on: engine, pauseEngine: pauseAtEnd)
       return
     }
-    startRamp(from: current, to: 0, duration: duration, pauseOnFinish: true)
+    startRamp(from: current, to: 0, duration: duration, pauseOnFinish: pauseAtEnd)
   }
 
-  /// Smoothly restores the original volume if the user cancels an interactive swipe-back.
+  /// Smoothly restores the original volume (and resumes playback if needed) when an interactive
+  /// swipe-back is cancelled so the video keeps playing seamlessly.
   func cancelAndRestore(duration: TimeInterval = 0.14) {
     guard captured, let engine else { reset(); return }
     fadingOut = false
     if !wasMuted && engine.isMuted { engine.isMuted = false }
+    if (didPauseEngine || wasPlaying) && engine.timeControlStatus == .paused {
+      didPauseEngine = false
+      engine.play()
+    }
     let current = engine.presentationVolume
     if abs(baseVolume - current) <= 0.01 {
       engine.presentationVolume = baseVolume
@@ -78,6 +90,8 @@ import UIKit
     }
     captured = false
     fadingOut = false
+    wasPlaying = false
+    didPauseEngine = false
     engine = nil
   }
 
@@ -85,14 +99,19 @@ import UIKit
     stopDisplayLink()
     captured = false
     fadingOut = false
+    wasPlaying = false
+    didPauseEngine = false
     engine = nil
   }
 
-  private func finishSilence(on engine: any PlaybackEngine) {
+  private func finishSilence(on engine: any PlaybackEngine, pauseEngine: Bool) {
     stopDisplayLink()
     engine.presentationVolume = 0
     engine.isMuted = true
-    engine.pause()
+    if pauseEngine {
+      didPauseEngine = true
+      engine.pause()
+    }
   }
 
   private func startRamp(from: Float, to: Float, duration: TimeInterval, pauseOnFinish: Bool) {
@@ -112,13 +131,13 @@ import UIKit
     guard let engine else { stopDisplayLink(); return }
     let elapsed = CACurrentMediaTime() - fadeStart
     let t = min(1.0, max(0.0, elapsed / fadeDuration))
-    if pauseOnFinish {
+    if fadingOut {
       // Perceptual exponent (2.2) matches logarithmic hearing so audio feels smoothly receding
       // and completely disappears right around the midpoint of the card shrink animation.
       let value = fadeFrom * Float(pow(1.0 - t, 2.2))
       engine.presentationVolume = value
       if t >= 1.0 {
-        finishSilence(on: engine)
+        finishSilence(on: engine, pauseEngine: pauseOnFinish)
       }
     } else {
       let eased = Float(1.0 - pow(1.0 - t, 2.0))
@@ -142,11 +161,11 @@ import UIKit
   weak var page: UIViewController?
   let fader = PlaybackExitAudioFader()
   private var generation = 0
-  /// Still the top page, with something presented over it (a picture viewer from the comments,
-  /// a share sheet): the page has not been left, and the video keeps playing under the cover.
-  private var covered: Bool {
-    guard let page, let navigation, navigation.topViewController === page else { return false }
-    return navigation.view.window?.rootViewController?.presentedViewController != nil
+  /// Still the top page (either covered by a modal sheet/viewer, or an interactive swipe-back
+  /// was cancelled so this page remained on top): never tear down playback.
+  private var stillActiveTopPage: Bool {
+    guard let page, let navigation else { return false }
+    return navigation.topViewController === page && page.viewIfLoaded?.window != nil
   }
 
   func appeared() {
@@ -159,7 +178,11 @@ import UIKit
     let ticket = generation
     let finish = {
       DispatchQueue.main.async {
-        guard self.generation == ticket, !self.covered else { return }
+        guard self.generation == ticket else { return }
+        if self.stillActiveTopPage {
+          self.fader.cancelAndRestore(duration: 0.12)
+          return
+        }
         action()
         self.fader.finishAfterStop()
       }
@@ -187,12 +210,14 @@ private struct VideoExitAudioProbe: UIViewControllerRepresentable {
   let enabled: Bool
   let player: (any PlaybackEngine)?
   let fader: PlaybackExitAudioFader
+  let onDidAppear: (() -> Void)?
 
   func makeUIViewController(context: Context) -> Probe { Probe() }
   func updateUIViewController(_ probe: Probe, context: Context) {
     probe.enabled = enabled
     probe.player = player
     probe.fader = fader
+    probe.onDidAppear = onDidAppear
   }
   static func dismantleUIViewController(_ probe: Probe, coordinator: ()) {
     probe.cleanupListener()
@@ -202,6 +227,7 @@ private struct VideoExitAudioProbe: UIViewControllerRepresentable {
     var enabled = true
     weak var player: (any PlaybackEngine)?
     weak var fader: PlaybackExitAudioFader?
+    var onDidAppear: (() -> Void)?
     private weak var ownerVC: UIViewController?
 
     override func loadView() {
@@ -219,6 +245,7 @@ private struct VideoExitAudioProbe: UIViewControllerRepresentable {
       super.viewDidAppear(animated)
       captureOwner()
       fader?.cancelAndRestore(duration: 0.12)
+      onDidAppear?()
     }
 
     private func captureOwner() {
@@ -257,33 +284,32 @@ private struct VideoExitAudioProbe: UIViewControllerRepresentable {
           },
           onEnd: { [weak fader] finished in
             if finished {
-              fader?.fadeOutAndPause(duration: 0.14)
+              fader?.fadeOutAndPause(duration: 0.14, pauseAtEnd: false)
             } else {
-              fader?.cancelAndRestore(duration: 0.15)
+              fader?.cancelAndRestore(duration: 0.14)
             }
           }
         )
         coordinator.notifyWhenInteractionChanges { [weak fader] context in
           if context.isCancelled {
-            fader?.cancelAndRestore(duration: 0.15)
+            fader?.cancelAndRestore(duration: 0.14)
           } else {
-            fader?.fadeOutAndPause(duration: 0.14)
+            fader?.fadeOutAndPause(duration: 0.14, pauseAtEnd: false)
           }
         }
-        coordinator.animate(alongsideTransition: nil) { [weak self, weak fader, weak owner] context in
+        coordinator.animate(alongsideTransition: nil) { [weak fader, weak owner] context in
           if let owner { CardZoom.removePopListener(for: owner) }
           if context.isCancelled {
-            fader?.cancelAndRestore(duration: 0.15)
+            fader?.cancelAndRestore(duration: 0.14)
           } else {
-            fader?.fadeOutAndPause(duration: 0.06)
+            fader?.fadeOutAndPause(duration: 0.06, pauseAtEnd: false)
           }
-          _ = self
         }
       } else {
         // Back button tap: ~0.37s card shrink -> fade smoothly to silence in 0.16s (midpoint).
-        fader.fadeOutAndPause(duration: 0.16)
+        fader.fadeOutAndPause(duration: 0.16, pauseAtEnd: false)
         coordinator.animate(alongsideTransition: nil) { [weak fader] context in
-          if context.isCancelled { fader?.cancelAndRestore(duration: 0.15) }
+          if context.isCancelled { fader?.cancelAndRestore(duration: 0.14) }
         }
       }
     }
@@ -293,6 +319,7 @@ private struct VideoExitAudioProbe: UIViewControllerRepresentable {
 private struct VideoPageNavigation: ViewModifier {
   let player: (any PlaybackEngine)?
   let stopOnDisappear: Bool
+  let onDidAppear: (() -> Void)?
   let leave: () -> Void
   @State private var departure = VideoPageDeparture()
   func body(content: Content) -> some View {
@@ -304,8 +331,13 @@ private struct VideoPageNavigation: ViewModifier {
       }.frame(width: 0, height: 0)
     }
     .background {
-      VideoExitAudioProbe(enabled: stopOnDisappear, player: player, fader: departure.fader)
-        .frame(width: 0, height: 0)
+      VideoExitAudioProbe(
+        enabled: stopOnDisappear,
+        player: player,
+        fader: departure.fader,
+        onDidAppear: onDidAppear
+      )
+      .frame(width: 0, height: 0)
     }
       .onAppear { departure.appeared() }
       .onDisappear { if stopOnDisappear { departure.leave(leave) } }
@@ -316,8 +348,14 @@ extension View {
   func videoPageNavigation(
     player: (any PlaybackEngine)? = nil,
     stopOnDisappear: Bool,
+    onDidAppear: (() -> Void)? = nil,
     leave: @escaping () -> Void
   ) -> some View {
-    modifier(VideoPageNavigation(player: player, stopOnDisappear: stopOnDisappear, leave: leave))
+    modifier(VideoPageNavigation(
+      player: player,
+      stopOnDisappear: stopOnDisappear,
+      onDidAppear: onDidAppear,
+      leave: leave
+    ))
   }
 }

@@ -87,9 +87,26 @@ struct HomeChannelTopAction: Equatable {
   }
 
   private static var generation = 0
+  private final class WeakView {
+    weak var view: UIView?
+    init(_ view: UIView) { self.view = view }
+  }
+  private static var activeMorphViews: [WeakView] = []
 
   static func cancelPending() {
     generation &+= 1
+    restoreActiveMorphs()
+  }
+
+  static func restoreActiveMorphs() {
+    guard !activeMorphViews.isEmpty else { return }
+    let views = activeMorphViews.compactMap(\.view)
+    activeMorphViews.removeAll()
+    UIView.performWithoutAnimation {
+      for view in views where view.transform != .identity {
+        view.transform = .identity
+      }
+    }
   }
 
   private static func layerAnimationCount(_ layer: CALayer) -> Int {
@@ -100,14 +117,6 @@ struct HomeChannelTopAction: Equatable {
       }
     }
     return count
-  }
-
-  private static func containsVisualEffectView(_ view: UIView) -> Bool {
-    if view is UIVisualEffectView { return true }
-    for sub in view.subviews {
-      if containsVisualEffectView(sub) { return true }
-    }
-    return false
   }
 
   private static func capture(in bar: UITabBar, usePresentation: Bool) -> Snapshot {
@@ -285,37 +294,10 @@ struct HomeChannelTopAction: Equatable {
       return true
     }
 
-    // 4. Newly revealed non-glass tab items/labels fade in smoothly while the pill springs open.
-    // Never animate alpha on a UIVisualEffectView (breaks Liquid Glass refraction).
-    var fadeCandidates: [(view: UIView, targetAlpha: CGFloat)] = []
-    for (id, afterEntry) in after.entries {
-      guard let view = afterEntry.view,
-            !afterEntry.hidden, afterEntry.alpha > 0.05,
-            afterEntry.frame.width >= 8, afterEntry.frame.height >= 8,
-            !containsVisualEffectView(view)
-      else { continue }
-      let wasInvisible: Bool
-      if let prev = before.entries[id] {
-        wasInvisible = prev.hidden || prev.alpha < 0.05 || prev.frame.width < 2 || prev.frame.height < 2
-      } else {
-        wasInvisible = true
-      }
-      guard wasInvisible else { continue }
-      // Never fade out the glass morph container itself or its ancestors.
-      let protectsContainer = morphTargets.contains { target in
-        target.view === view || target.view.isDescendant(of: view)
-      }
-      if !protectsContainer {
-        fadeCandidates.append((view, afterEntry.alpha))
-      }
-    }
-    let fadeIns = fadeCandidates.filter { candidate in
-      !fadeCandidates.contains { other in
-        other.view !== candidate.view && candidate.view.isDescendant(of: other.view)
-      }
-    }
-
+    // Never set alpha = 0 on private UITabBar subviews: on iOS 26 Liquid Glass, interrupting an
+    // alpha animation on internal tab buttons can leave a tab icon (e.g. 首页) permanently blank.
     let rtl = bar.effectiveUserInterfaceLayoutDirection == .rightToLeft
+    activeMorphViews = morphTargets.map { WeakView($0.view) }
     UIView.performWithoutAnimation {
       for target in morphTargets {
         let bf = target.before, af = target.after
@@ -326,11 +308,9 @@ struct HomeChannelTopAction: Equatable {
         let dy = bf.midY - af.midY
         target.view.transform = CGAffineTransform(translationX: dx, y: dy).scaledBy(x: sx, y: sy)
       }
-      for item in fadeIns {
-        item.view.alpha = 0
-      }
     }
 
+    let targets = morphTargets.map(\.view)
     UIView.animate(
       withDuration: 0.46,
       delay: 0,
@@ -338,12 +318,15 @@ struct HomeChannelTopAction: Equatable {
       initialSpringVelocity: 0.4,
       options: [.allowUserInteraction, .beginFromCurrentState]
     ) {
-      for target in morphTargets { target.view.transform = .identity }
-      for item in fadeIns { item.view.alpha = item.targetAlpha }
-    } completion: { finished in
-      guard finished else { return }
-      for target in morphTargets { target.view.transform = .identity }
-      for item in fadeIns { item.view.alpha = item.targetAlpha }
+      for view in targets { view.transform = .identity }
+    } completion: { _ in
+      for view in targets where view.transform != .identity {
+        view.transform = .identity
+      }
+      activeMorphViews.removeAll { entry in
+        guard let v = entry.view else { return true }
+        return targets.contains { $0 === v }
+      }
     }
     return true
   }

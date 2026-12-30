@@ -70,6 +70,7 @@ struct DetailView: View {
   @State private var detailError: String?
   @State private var reload = 0
   @State private var retryPlayback = 0
+  @State private var awaitingReturnConfirm = false
   @State private var brightness: CGFloat?
   @AppStorage("play.subtitleSize") private var subtitleSize = 16.0
   @State private var danmakuList = false
@@ -744,7 +745,11 @@ struct DetailView: View {
           choice.wrappedValue = target; restart.wrappedValue += 1
         }
       }
-      .task(id: "\(source.bvid):\(cid ?? 0):\(retryPlayback):\(accounts.state.owner(.role(.video)) ?? "")") {
+      .task(id: "\(source.bvid):\(cid ?? 0):\(retryPlayback):\(awaitingReturnConfirm):\(accounts.state.owner(.role(.video)) ?? "")") {
+        // After a covered video page released playback (e.g. when a recommended video was pushed on
+        // top), wait until `viewDidAppear` confirms the pop actually completed instead of waking up
+        // the underlying decoder during a cancelled interactive swipe-back.
+        guard !awaitingReturnConfirm else { return }
         let presentation = $theater
         let selection = $cid
         let nextArchive = $following
@@ -940,12 +945,18 @@ struct DetailView: View {
       }
       .videoPageNavigation(
         player: model.engine,
-        stopOnDisappear: !handedOffToMiniPlayer && !theater && !sponsorPanel && !playbackOptions && !danmakuList && !listen && !agentSheet
+        stopOnDisappear: !handedOffToMiniPlayer && !theater && !sponsorPanel && !playbackOptions && !danmakuList && !listen && !agentSheet,
+        onDidAppear: {
+          if awaitingReturnConfirm {
+            awaitingReturnConfirm = false
+          }
+        }
       ) {
         guard !handedOffToMiniPlayer, !InAppMiniPlayer.shared.owns(model.engine) else { return }
         if AgentAppBridge.shared.activeVideoContext?.model === model {
           AgentAppBridge.shared.activeVideoContext = nil
         }
+        awaitingReturnConfirm = true
         model.leavePlaybackPage()
         if let brightness { WindowMetrics.brightness = brightness }
         brightness = nil

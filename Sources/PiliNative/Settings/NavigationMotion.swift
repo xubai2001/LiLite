@@ -122,9 +122,19 @@ private let debugAnimationSpeed = ProcessInfo.processInfo.environment["PILI_ANIM
   }
 }
 @MainActor enum MotionRouting {
+  private static func isPresentedModally(_ vc: UIViewController) -> Bool {
+    var current: UIViewController? = vc
+    while let node = current {
+      if node.presentingViewController != nil { return true }
+      current = node.parent
+    }
+    return false
+  }
   static func animator(_ nav: UINavigationController, _ operation: UINavigationController.Operation,
     _ fromVC: UIViewController, _ toVC: UIViewController) -> UIViewControllerAnimatedTransitioning? {
     if operation == .pop { ListRowSelection.clear(returningTo: toVC, in: nav) }
+    // Never hijack navigation inside modal sheets with CardZoom or custom page transitions.
+    if isPresentedModally(nav) { return nil }
     let mode = PageMotion.current
     let state = nav.interactivePopGestureRecognizer?.state
     let contentState = nav.piliContentPopGesture?.state

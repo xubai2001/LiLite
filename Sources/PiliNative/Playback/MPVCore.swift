@@ -200,6 +200,13 @@ final class MPVCore: @unchecked Sendable {
       self.entryID = -1
       self.needsExternalAudio = !(audio ?? "").isEmpty
       for (key, value) in options { mpv_set_property_string(handle, key, value) }
+      // Freeing an earlier mpv_render_context (e.g. when returning to a covered video page) clears
+      // the selected video track internally in mpv 0.41 while leaving `vid=auto` unchanged, making
+      // a plain `vid=auto` a no-op. Cycling `vid` through `no` -> `auto` forces re-selection.
+      if options["vid"] != "no" {
+        mpv_set_property_string(handle, "vid", "no")
+        mpv_set_property_string(handle, "vid", "auto")
+      }
       let code = pili_mpv_load(handle, url, audio ?? "", reference,
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         start, paused ? 1 : 0)
@@ -210,7 +217,6 @@ final class MPVCore: @unchecked Sendable {
     }
   }
   func stop() {
-    abortPlayback()
     queue.async { [weak self] in
       guard let self, !self.stopped else { return }
       self.active = false
